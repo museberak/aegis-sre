@@ -46,7 +46,10 @@ def _health_ok(url: str) -> bool:
 class AgentLoop:
     def __init__(self, repo: Path, url: str, traces_dir: Path, config: Config | None = None,
                  service: ServiceManager | None = None):
-        self.repo = Path(repo)
+        # Resolve to absolute: the loop runs git commands with cwd=self.repo
+        # and hands the same path to ServiceManager; a relative path breaks
+        # if any subprocess changes its working directory.
+        self.repo = Path(repo).resolve()
         self.url = url
         self.config = config or Config.from_env()
         self.traces_dir = Path(traces_dir)

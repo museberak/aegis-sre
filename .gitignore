@@ -7,6 +7,7 @@ traces/*.jsonl
 !traces/sample-run-a.jsonl
 !traces/trap-pack-run.jsonl
 !traces/trap-pack-official-blind.jsonl
+!traces/trap-pack-official-postfix.jsonl
 sandbox/demo-repo/
 sandbox/demo-repo*/
 kill.switch

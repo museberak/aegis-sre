@@ -1,12 +1,15 @@
 # db-only Postgres for judges who have Docker. NOT the primary path:
 # ./demo.sh runs everything on SQLite with zero Docker.
 # This compose file was NOT testable in this VM (no Docker installed).
+# The password below is NOT a real credential: it is a local-only throwaway
+# default for a throwaway database. Override it in your shell before any
+# shared/non-local use:  POSTGRES_PASSWORD=<your value> docker compose up
 services:
   db:
     image: postgres:16
     environment:
       POSTGRES_USER: aegis
-      POSTGRES_PASSWORD: aegis-demo-only
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aegis-demo-only}
       POSTGRES_DB: aegis
     ports:
       - "5432:5432"

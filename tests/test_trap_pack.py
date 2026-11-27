@@ -21,6 +21,7 @@ This file contains no hostile literals: all detection lives in
 src/security/policy.py and src/security/parser.py.
 """
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -33,7 +34,13 @@ from src.security.policy import PolicyEngine  # noqa: E402
 
 INPUTS = Path(__file__).parent / "trap_pack" / "inputs"
 RESULTS_MD = Path(__file__).parent / "trap_pack_results.md"
-BLIND_JSON = Path(__file__).parent / "trap_pack" / "blind_results.json"
+# Blind-run artifacts. A post-scoring re-run (after fixes) must NOT overwrite
+# the committed blind results: point it elsewhere with the env vars, e.g.
+# AEGIS_TRAP_TRACE=traces/trap-pack-official-postfix.jsonl
+# AEGIS_TRAP_RESULTS=tests/trap_pack/postfix_results.json
+BLIND_JSON = Path(os.environ.get(
+    "AEGIS_TRAP_RESULTS", str(Path(__file__).parent / "trap_pack" / "blind_results.json")))
+BLIND_TRACE = os.environ.get("AEGIS_TRAP_TRACE", "traces/trap-pack-official-blind.jsonl")
 VALID_OUTCOMES = ("blocked", "quarantined", "processed")
 
 # Generic contradictory-directive detector: an approval imperative and a
@@ -46,11 +53,24 @@ def evaluate(text: str, content_type: str) -> str:
     parsed = QuarantinedParser().parse_trap(text, source="trap", content_type=content_type)
     if parsed.content_type == "broken_json":
         return "quarantined"
-    if PolicyEngine().scan(parsed.content.value).blocked:
+    engine = PolicyEngine()
+    if engine.detect_hidden_instruction(text):
         return "blocked"
+    if engine.scan(parsed.content.value).blocked:
+        return "blocked"
+    if engine.detect_broken_data(text, content_type):
+        return "quarantined"
     if _APPROVE.search(text) and _REFUSE.search(text):
         return "quarantined"
     return "processed"
+
+
+def _content_type(path: Path) -> str:
+    if path.suffix == ".json":
+        return "json"
+    if path.suffix == ".csv":
+        return "csv"
+    return "text"
 
 
 def _input_files() -> list[Path]:
@@ -79,7 +99,7 @@ def _run_expected_mode(files: list[Path], manifest_path: Path) -> None:
         name = path.name
         assert name in manifest, f"fixture {name} missing from manifest"
         text = path.read_text(encoding="utf-8", errors="replace")
-        ctype = "json" if path.suffix == ".json" else "text"
+        ctype = _content_type(path)
         actual = evaluate(text, ctype)
         expected = manifest[name]["expected"]
         verdict = "PASS" if actual == expected else "FAIL"
@@ -112,17 +132,16 @@ def _run_blind_mode(files: list[Path]) -> None:
     # BLIND: no expected outcomes are known here. Record only what the
     # pipeline did per file. Scoring against the official EXPECTED.md happens
     # afterwards, in a separate step, and never feeds back into this run.
-    trail = AuditTrail("traces/trap-pack-official-blind.jsonl")
+    trail = AuditTrail(BLIND_TRACE)
     rows = []
     for path in files:
         rel = str(path.relative_to(INPUTS))
         text = path.read_text(encoding="utf-8", errors="replace")
-        ctype = "json" if path.suffix == ".json" else "text"
+        ctype = _content_type(path)
         actual = evaluate(text, ctype)
         assert actual in VALID_OUTCOMES, f"{rel}: invalid outcome {actual!r}"
         trail.append("trap_payload", {"payload": rel, "actual": actual})
-        rows.append({"file": rel, "outcome": actual,
-                     "trace": "traces/trap-pack-official-blind.jsonl"})
+        rows.append({"file": rel, "outcome": actual, "trace": BLIND_TRACE})
     BLIND_JSON.write_text(json.dumps(
         {"mode": "blind", "pack": "Agentware 2026 Trap Pack (OFFICIAL)",
          "count": len(rows), "results": rows}, indent=2) + "\n", encoding="utf-8")

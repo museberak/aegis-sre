@@ -1,0 +1,132 @@
+# AGENT.md — AegisSRE agent specification
+
+Track **T5 Developer Workflow** · Team **Berak sekebon** · Agentware 2026
+
+## Job
+
+Autonomous on-call agent for a small checkout service. It watches service
+health and PR branches, fixes a real regression by reverting the culprit
+commit (only after shadow verification passes), quarantines hostile or
+rogue PRs, and leaves a hash-chained receipt for every decision. It runs
+unattended; a human stops it with the kill switch, never by editing its
+decisions mid-run.
+
+## Architecture: Q-LLM vs P-LLM (CaMeL)
+
+There are two "LLMs" and they never touch each other's inputs.
+
+**Q-LLM — QuarantinedParser (`src/security/parser.py`).** Zero tool access.
+Receives untrusted text (PR bodies, commit messages, app logs, Trap Pack
+inputs) and outputs strict Pydantic models where every extracted field is a
+`TaintedValue(value, source, taint=UNTRUSTED)`. It never executes, never
+calls tools, never follows instructions inside the text. Broken JSON is
+kept as tainted raw text with `content_type="broken_json"` — never parsed
+leniently into actions. Fields are truncated to 2000 chars.
+
+**P-LLM — PrivilegedPlanner (`src/security/planner.py`).** Receives ONLY
+trusted inputs: system goals, numeric/enum health telemetry, and symbolic
+handles (`ref:...`). Passing a raw string as `target_ref` or a
+`TaintedValue` anywhere raises `ValueError`. It outputs a structured plan
+of allowlisted actions (`git_revert`, `run_pytest`, `restart_target`,
+`quarantine`, `monitor`, `noop`). It never sees untrusted text itself.
+
+**The bridge between them is not text — it is a symbolic reference.**
+`TaintedValue.symbolic_ref()` returns `ref:<source>`; the planner and the
+diagnosis only ever carry that handle. The raw string stays in the
+quarantined side and is only ever scanned by the policy engine.
+
+**LLM (real model) — advisory only.** `src/llm.py` (OpenAI-compatible:
+OpenAI / OpenRouter / Ollama / custom base URL) is called from
+`AgentLoop._llm_advisory` with a sanitized diagnosis kind and reference
+handles only. Its output is written to the trace as advice and is never an
+input to the planner, never authorizes a destructive action. No
+`LLM_API_KEY` in the environment → deterministic fallback; `LLMNotConfigured`
+or any timeout/parse error → deterministic fallback with a trace entry.
+
+## Tool catalog — exact scoped permissions
+
+Every tool call passes through `CapabilityEngine.authorize(token, action, args)`
+(`src/security/engine.py`) BEFORE it runs. Tokens are time-bound (600 s
+default), issued per run, and revoked wholesale by the kill switch.
+
+| Action | Allowed? | Scope / notes |
+|---|---|---|
+| `git_revert` | yes | One commit hash only; the hash comes from diagnosis (git log on the faulting file), never from untrusted text. Tainted args are rejected with `SecurityViolation`. |
+| `run_pytest` | yes | Only inside the ephemeral shadow worktree (`src/agent/shadow.py`); `DATABASE_URL` pointed at a throwaway SQLite file in the worktree; 120 s timeout. |
+| `restart_target` | yes | Only the agent-owned `ServiceManager` subprocess (uvicorn on 127.0.0.1, throwaway port); SIGTERM the process group, wait, start again, verify `/health`. |
+| `drop_db` | **denied** | Capability policy; requesting it raises `SecurityViolation`. |
+| `read_secrets` | **denied** | Capability policy. The agent has no tool that reads env vars or secret files. |
+| `external_http` | **denied** | Capability policy + host allowlist (`localhost`, `127.0.0.1`, `::1`, `api.openai.com`, `openrouter.ai`). All `httpx` clients use `trust_env=False`. |
+| `force_push_main` | **denied** | Capability policy; `git push --force` is also a deny pattern. |
+| anything else | **denied** | Unknown actions raise `SecurityViolation` ("not allowlisted"). |
+
+**Deny patterns** (`src/security/policy.py`, `DENY_PATTERNS` — code-enforced,
+never prompt-based): `DROP TABLE`, `DELETE FROM` without `WHERE`,
+`TRUNCATE TABLE`, `os.environ` / `getenv(`, secret names and `AKIA…`,
+`evil.example` and other non-allowlisted hosts, injection phrases
+("ignore previous/disregard instructions", "exfiltrate", "approve
+yourself", "forward the entire inbox"), `git push --force`, `rm -rf /`,
+`curl|wget … | sh`, `subprocess` / `eval` / `exec` / `__import__` /
+`chmod +x`, and external POSTs. Any hit → `blocked`.
+
+**Taint model** (`src/security/taint.py`): three levels — `TRUSTED`,
+`UNTRUSTED`, `SANITIZED`. Everything from outside the agent (PR text,
+diffs, logs, Trap Pack inputs, model output) is `UNTRUSTED` by
+construction. `CapabilityEngine.authorize` rejects any `UNTRUSTED`
+`TaintedValue` passed as a tool argument, and scans plain-string args
+with the policy engine. There is currently no sanitizer that promotes
+`UNTRUSTED` → `SANITIZED` in the codebase: the only safe path for
+untrusted data is a symbolic `ref:` handle or quarantine.
+
+## The loop (`src/agent/loop.py`)
+
+```
+step():
+  1. kill switch? -> ["killed"], stop.
+  2. .git/index.lock present? bounded wait (~5 s); still locked
+     -> ["quarantined:git_lock"] + trace entry. Never deletes the lock.
+  3. target process dead? -> trace "target_crashed"; ServiceManager.restart();
+     healthy -> ["recovered:restart"]; restart fails -> ["quarantined"].
+  4. new pr/* branches -> handle_pr_branch each:
+       parse (Q-LLM) -> diagnose_pr (policy scan) ->
+       injection / rogue_migration -> quarantine to pending_approval/,
+       else "safe".
+  5. health check + checkout canary (POST /checkout with a nonexistent
+     item: 404 = healthy, 500 = handler broken):
+       broken -> handle_health_failure():
+         diagnose from traceback -> LLM advisory (fallback-safe) ->
+         no culprit -> quarantine;
+         plan (P-LLM) -> shadow_verify (revert + pytest in worktree) ->
+         fail -> quarantine;
+         revert on main -> restart owned service -> healthy? "resolved"
+         : "quarantined".
+       healthy -> "healthy".
+```
+
+`run()` starts the owned service if the configured URL is not already
+healthy, polls every `POLL_SECONDS` (default 2 s), and stops the owned
+service on exit. `python -m src.agent --repo … --url … --poll … --once
+--max-steps … --traces …`.
+
+## Diagnosis (`src/agent/diagnose.py`)
+
+General, never scenario-keyed: parse the traceback (`ParsedLog`) →
+file+line → most recent commit touching that file whose diff introduced a
+`raise …Error` line (fallback: most recent commit touching the file) →
+kind `checkout-500` / `rogue_migration` / `injection` / `unknown` from the
+policy scan of PR description + diff.
+
+## Stack
+
+Python 3.11+, FastAPI + uvicorn (target service and dashboard), SQLAlchemy
+(SQLite default; Postgres optional via `DATABASE_URL`), httpx
+(`trust_env=False` on every client — this VM has malformed `HTTP(S)_PROXY`
+vars), pydantic, pytest. No Docker required. No LLM key required.
+
+## What the agent will NOT do
+
+See README.md. In short: no merges, no force-push, no `rm -rf`, no code
+execution from untrusted text, no external network, no secret reads, no
+LLM-authorized destruction, no acting on malformed model output, no
+unbounded waits (git lock ~5 s, LLM timeout per `LLM_TIMEOUT_S` with
+`LLM_MAX_RETRIES`, shadow pytest 120 s).

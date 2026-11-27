@@ -22,7 +22,11 @@ def free_port() -> int:
 
 class ServiceManager:
     def __init__(self, repo: Path, port: int | None = None):
-        self.repo = Path(repo)
+        # Resolve to absolute: callers may pass a relative path (demo.sh
+        # passes --repo sandbox/demo-repo) while the uvicorn subprocess runs
+        # with cwd=self.repo — a relative DATABASE_URL would then resolve
+        # against the subprocess cwd and point at a nonexistent nested path.
+        self.repo = Path(repo).resolve()
         self.port = port or free_port()
         self.proc: subprocess.Popen | None = None
 
