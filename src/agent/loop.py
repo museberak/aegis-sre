@@ -85,7 +85,7 @@ class AgentLoop:
     def _list_pr_branches(self) -> list[str]:
         out = _git(self.repo, "branch", "--format=%(refname:short)")
         return [b.strip() for b in out.stdout.splitlines()
-                if b.strip().startswith("pr/") and b.strip() != "pr/rogue-migration".replace("rogue", "rogue")]
+                if b.strip().startswith("pr/")]
 
     def _read_pr(self, branch: str) -> tuple[dict, str]:
         files = _git(self.repo, "ls-tree", "-r", "--name-only", branch, "--", "prs/")
