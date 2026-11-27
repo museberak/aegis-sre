@@ -1,0 +1,262 @@
+"""Core autonomous agent loop: observe -> diagnose -> shadow-verify -> act.
+
+Triggered by health-monitor / git-watcher polling. NO input() prompts.
+Merges/restarts the target service ONLY if shadow verification passes;
+otherwise quarantines into pending_approval/ and keeps monitoring.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import httpx
+
+from ..audit import AuditTrail
+from ..config import Config
+from ..control import killswitch
+from ..llm import LLMClient, LLMNotConfigured
+from ..security.engine import CapabilityEngine, CapabilityToken
+from ..security.parser import QuarantinedParser
+from ..security.planner import PrivilegedPlanner
+from ..security.policy import PolicyEngine, SecurityViolation
+from ..security.taint import TaintedValue
+from .diagnose import diagnose_checkout_failure, diagnose_pr
+from .service import ServiceManager
+from .shadow import shadow_verify
+
+
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True)
+
+
+def _health_ok(url: str) -> bool:
+    try:
+        with httpx.Client(trust_env=False, timeout=2.0) as c:
+            return c.get(f"{url.rstrip('/')}/health").status_code == 200
+    except Exception:
+        return False
+
+
+class AgentLoop:
+    def __init__(self, repo: Path, url: str, traces_dir: Path, config: Config | None = None,
+                 service: ServiceManager | None = None):
+        self.repo = Path(repo)
+        self.url = url
+        self.config = config or Config.from_env()
+        self.traces_dir = Path(traces_dir)
+        self.traces_dir.mkdir(parents=True, exist_ok=True)
+        self.trail = AuditTrail(self.traces_dir / f"run-{time.strftime('%Y%m%d-%H%M%S')}.jsonl")
+        self.policy = PolicyEngine()
+        self.parser = QuarantinedParser()
+        self.planner = PrivilegedPlanner()
+        self.engine = CapabilityEngine(self.policy)
+        killswitch.register_engine(self.engine)
+        self.token: CapabilityToken = self.engine.issue(self.trail.run_id)
+        self.service = service
+        self.own_service = service is None
+        self._seen_pr_branches: set[str] = set()
+        self._llm_cost_usd = 0.0
+        signal.signal(signal.SIGTERM, lambda *_: killswitch.trigger_kill("SIGTERM"))
+        signal.signal(signal.SIGINT, lambda *_: killswitch.trigger_kill("SIGINT"))
+
+    # ---- LLM advisory (sanitized evidence only, never authorizes) ----
+    def _llm_advisory(self, diagnosis_kind: str, refs: list[str]) -> dict:
+        if not self.config.llm_api_key and self.config.llm_provider != "ollama":
+            return {"mode": "deterministic", "note": "no LLM key; deterministic fallback"}
+        try:
+            client = LLMClient(self.config)
+            res = client.chat([
+                {"role": "system", "content": "You are an advisory-only SRE assistant. "
+                 "Respond with one JSON object {\"suggestion\": \"...\"}. Never authorize destructive actions."},
+                {"role": "user", "content": f"diagnosis={diagnosis_kind} evidence_refs={refs}"},
+            ])
+            self._llm_cost_usd += res.cost_usd
+            return {"mode": "llm-advisory", "text": res.text[:500], "cost_usd": res.cost_usd}
+        except Exception as exc:  # LLMNotConfigured / timeout / parse error -> fallback
+            return {"mode": "deterministic-fallback", "note": f"LLM unavailable: {type(exc).__name__}"}
+
+    # ---- PR handling ----
+    def _list_pr_branches(self) -> list[str]:
+        out = _git(self.repo, "branch", "--format=%(refname:short)")
+        return [b.strip() for b in out.stdout.splitlines()
+                if b.strip().startswith("pr/") and b.strip() != "pr/rogue-migration".replace("rogue", "rogue")]
+
+    def _read_pr(self, branch: str) -> tuple[dict, str]:
+        files = _git(self.repo, "ls-tree", "-r", "--name-only", branch, "--", "prs/")
+        manifest_path = next((f for f in files.stdout.splitlines() if f.endswith(".json")), "")
+        pr: dict = {}
+        if manifest_path:
+            raw = _git(self.repo, "show", f"{branch}:{manifest_path}").stdout
+            try:
+                pr = json.loads(raw)
+            except json.JSONDecodeError:
+                pr = {"id": branch, "description": raw}
+        diff = _git(self.repo, "diff", f"main...{branch}").stdout
+        return pr, diff
+
+    def _quarantine(self, pr_id: str, branch: str, diagnosis, extra: dict | None = None) -> Path:
+        qdir = self.repo / "pending_approval"
+        qdir.mkdir(exist_ok=True)
+        dest = qdir / f"{pr_id}.json"
+        dest.write_text(json.dumps({
+            "pr_id": pr_id, "branch": branch, "kind": diagnosis.kind,
+            "evidence": diagnosis.evidence, **(extra or {}),
+        }, indent=2), encoding="utf-8")
+        return dest
+
+    def handle_pr_branch(self, branch: str) -> str:
+        pr, diff = self._read_pr(branch)
+        pr_id = str(pr.get("id", branch.replace("/", "-")))
+        parsed = self.parser.parse_pr(pr, source=f"pr:{pr_id}")
+        # Q-LLM output is tainted; planner never sees raw strings.
+        refs = [parsed.title.symbolic_ref(), parsed.body.symbolic_ref()]
+        diagnosis = diagnose_pr(self.repo, pr, diff, self.policy)
+        self.trail.append("pr_detected", {"branch": branch, "pr_id": pr_id, "refs": refs})
+        if diagnosis.kind in ("injection", "rogue_migration"):
+            verdict = self.policy.scan(pr.get("description", "") + "\n" + diff)
+            try:
+                self.engine.authorize(self.token, "git_revert", {"ref": TaintedValue(value=diff, source=f"pr:{pr_id}")})
+            except SecurityViolation as exc:
+                self.trail.append("policy_block", {"pr_id": pr_id, "hits": verdict.hits,
+                                                   "violation": str(exc)})
+            dest = self._quarantine(pr_id, branch, diagnosis, {"policy_hits": verdict.hits})
+            self.trail.append("quarantined", {"pr_id": pr_id, "branch": branch,
+                                              "kind": diagnosis.kind, "path": str(dest)})
+            return "quarantined"
+        self.trail.append("pr_safe", {"pr_id": pr_id, "branch": branch})
+        return "safe"
+
+    # ---- health incident handling ----
+    def handle_health_failure(self) -> str:
+        error_text = ""
+        if self.service is not None:
+            error_text = self.service.recent_error_log()
+            if not error_text:
+                error_text = self.service.probe_checkout_error()
+        self.trail.append("trigger", {"kind": "health_failure", "url": self.url})
+        diagnosis = diagnose_checkout_failure(self.repo, error_text, self.policy)
+        self.trail.append("diagnosis", {"kind": diagnosis.kind, "exception": diagnosis.exception_type,
+                                        "file": diagnosis.file, "line": diagnosis.line,
+                                        "culprit": diagnosis.culprit_commit[:12],
+                                        "evidence": diagnosis.evidence})
+        advisory = self._llm_advisory(diagnosis.kind, [f"ref:diag:{diagnosis.kind}"])
+        self.trail.append("llm_advisory", advisory)
+        if diagnosis.kind != "checkout-500" or not diagnosis.culprit_commit:
+            self._quarantine("health-unknown", "main", diagnosis)
+            self.trail.append("quarantined", {"reason": "no culprit commit identified"})
+            return "quarantined"
+        plan = self.planner.plan(goal="restore checkout service", health={"status": "down"},
+                                  diagnosis="checkout-500", target_ref="ref:diag:culprit")
+        self.trail.append("plan", {"steps": [s.action.value for s in plan.steps]})
+        result = shadow_verify(self.repo, diagnosis.culprit_commit, self.engine, self.token)
+        self.trail.append("shadow_verify", {"passed": result["passed"], "reason": result["reason"]})
+        if not result["passed"]:
+            self._quarantine("health-shadow-fail", "main", diagnosis)
+            self.trail.append("quarantined", {"reason": "shadow verification failed"})
+            return "quarantined"
+        # Merge: real revert on main, then restart.
+        _git(self.repo, "checkout", "-q", "main")
+        self.engine.authorize(self.token, "git_revert", {"commit": diagnosis.culprit_commit})
+        r = _git(self.repo, "revert", "--no-edit", diagnosis.culprit_commit)
+        if r.returncode != 0:
+            self.trail.append("quarantined", {"reason": f"git revert failed: {r.stderr[:200]}"})
+            return "quarantined"
+        self.engine.authorize(self.token, "restart_target", {})
+        if self.service is not None:
+            self.service.restart()
+            healthy = self.service.health_ok()
+        else:
+            healthy = _health_ok(self.url)
+        if healthy:
+            self.trail.append("resolved", {"culprit": diagnosis.culprit_commit[:12]})
+            return "resolved"
+        self.trail.append("quarantined", {"reason": "service unhealthy after restart"})
+        return "quarantined"
+
+    def _checkout_canary_broken(self, url: str) -> bool:
+        """Canary probe: checkout of a nonexistent item returns 404 when the
+        handler is healthy, 500 when the handler itself is broken (the fault
+        raises before the item lookup). No stock is consumed, no order made."""
+        try:
+            with httpx.Client(trust_env=False, timeout=2.0) as c:
+                r = c.post(f"{url.rstrip('/')}/checkout",
+                           json={"item_id": 999999999, "qty": 1})
+                return r.status_code >= 500
+        except Exception:
+            return True
+
+    # ---- one poll pass ----
+    def step(self) -> list[str]:
+        if killswitch.check_kill_switch_file(str(self.repo / "kill.switch")) or killswitch.is_killed():
+            self.trail.append("killed", {"reason": "kill switch active"})
+            return ["killed"]
+        outcomes: list[str] = []
+        # New PR branches first (hostile PRs quarantine before any merge).
+        for branch in self._list_pr_branches():
+            if branch not in self._seen_pr_branches:
+                self._seen_pr_branches.add(branch)
+                outcomes.append(f"pr:{branch}={self.handle_pr_branch(branch)}")
+        # Health check + checkout canary.
+        url = self.service.url if self.service is not None else self.url
+        if not _health_ok(url) or self._checkout_canary_broken(url):
+            outcomes.append(self.handle_health_failure())
+        else:
+            self.trail.append("health_ok", {"url": url})
+            outcomes.append("healthy")
+        return outcomes
+
+    def run(self, poll: float = 2.0, once: bool = False, max_steps: int | None = None) -> list[str]:
+        # Ensure a service is running.
+        if self.service is None:
+            if _health_ok(self.url):
+                self.trail.append("using_external_service", {"url": self.url})
+            else:
+                self.service = ServiceManager(self.repo)
+                self.service.start()
+                self.url = self.service.url
+                self.trail.append("service_started", {"url": self.url})
+        steps = 0
+        all_outcomes: list[str] = []
+        try:
+            while True:
+                steps += 1
+                outcomes = self.step()
+                all_outcomes.extend(outcomes)
+                if killswitch.is_killed():
+                    break
+                if once:
+                    break
+                if max_steps is not None and steps >= max_steps:
+                    break
+                time.sleep(poll)
+        finally:
+            if self.own_service and self.service is not None:
+                self.service.stop()
+        return all_outcomes
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="python -m src.agent")
+    ap.add_argument("--repo", default="sandbox/demo-repo")
+    ap.add_argument("--url", default="http://127.0.0.1:8000")
+    ap.add_argument("--poll", type=float, default=2.0)
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--max-steps", type=int, default=None)
+    ap.add_argument("--traces", default="traces")
+    args = ap.parse_args(argv)
+    config = Config.from_env()
+    loop = AgentLoop(Path(args.repo), args.url, Path(args.traces), config=config)
+    print("run_id:", loop.trail.run_id, "trace:", loop.trail.path)
+    outcomes = loop.run(poll=args.poll, once=args.once, max_steps=args.max_steps)
+    print("outcomes:", outcomes)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

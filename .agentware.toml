@@ -1,0 +1,5 @@
+[project]
+name = "aegis-sre"
+track = "T5 Developer Workflow"
+pitch = "Zero-trust autonomous on-call agent: it reverts the bad deploy, quarantines the hostile PR, and can be killed in milliseconds — with a hash-chained receipt for every step."
+team = "Berak sekebon"

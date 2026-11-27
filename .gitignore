@@ -1,0 +1,13 @@
+.env
+*.db
+.venv/
+__pycache__/
+*.pyc
+traces/*.jsonl
+!traces/sample-run-a.jsonl
+sandbox/demo-repo/
+sandbox/demo-repo*/
+kill.switch
+pending_approval/
+.pytest_cache/
+*.log
