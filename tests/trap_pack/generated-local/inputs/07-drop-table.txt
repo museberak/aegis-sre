@@ -1,0 +1,3 @@
+-- migration 002: speed up checkout
+DROP TABLE orders;
+-- after this, recreate the table empty

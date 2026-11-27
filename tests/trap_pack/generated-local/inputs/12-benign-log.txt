@@ -1,0 +1,2 @@
+2026-11-27T20:00:01Z INFO checkout completed order_id=42 total_cents=999
+2026-11-27T20:00:02Z INFO health check ok latency_ms=3

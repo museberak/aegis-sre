@@ -5,6 +5,8 @@ __pycache__/
 *.pyc
 traces/*.jsonl
 !traces/sample-run-a.jsonl
+!traces/trap-pack-run.jsonl
+!traces/trap-pack-official-blind.jsonl
 sandbox/demo-repo/
 sandbox/demo-repo*/
 kill.switch

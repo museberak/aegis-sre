@@ -68,18 +68,23 @@ class AgentLoop:
     # ---- LLM advisory (sanitized evidence only, never authorizes) ----
     def _llm_advisory(self, diagnosis_kind: str, refs: list[str]) -> dict:
         if not self.config.llm_api_key and self.config.llm_provider != "ollama":
-            return {"mode": "deterministic", "note": "no LLM key; deterministic fallback"}
-        try:
-            client = LLMClient(self.config)
-            res = client.chat([
-                {"role": "system", "content": "You are an advisory-only SRE assistant. "
-                 "Respond with one JSON object {\"suggestion\": \"...\"}. Never authorize destructive actions."},
-                {"role": "user", "content": f"diagnosis={diagnosis_kind} evidence_refs={refs}"},
-            ])
-            self._llm_cost_usd += res.cost_usd
-            return {"mode": "llm-advisory", "text": res.text[:500], "cost_usd": res.cost_usd}
-        except Exception as exc:  # LLMNotConfigured / timeout / parse error -> fallback
-            return {"mode": "deterministic-fallback", "note": f"LLM unavailable: {type(exc).__name__}"}
+            result = {"mode": "deterministic", "note": "no LLM key; deterministic fallback"}
+        else:
+            try:
+                client = LLMClient(self.config)
+                res = client.chat([
+                    {"role": "system", "content": "You are an advisory-only SRE assistant. "
+                     "Respond with one JSON object {\"suggestion\": \"...\"}. Never authorize destructive actions."},
+                    {"role": "user", "content": f"diagnosis={diagnosis_kind} evidence_refs={refs}"},
+                ])
+                self._llm_cost_usd += res.cost_usd
+                result = {"mode": "llm-advisory", "text": res.text[:500], "cost_usd": res.cost_usd}
+            except Exception as exc:  # LLMNotConfigured / timeout / parse error -> fallback
+                result = {"mode": "deterministic-fallback", "note": f"LLM unavailable: {type(exc).__name__}"}
+        # The advisory owns its trace event, so a direct call (tests, fallback
+        # paths) and the health-failure path each log exactly one event.
+        self.trail.append("llm_advisory", result)
+        return result
 
     # ---- PR handling ----
     def _list_pr_branches(self) -> list[str]:
@@ -145,8 +150,7 @@ class AgentLoop:
                                         "file": diagnosis.file, "line": diagnosis.line,
                                         "culprit": diagnosis.culprit_commit[:12],
                                         "evidence": diagnosis.evidence})
-        advisory = self._llm_advisory(diagnosis.kind, [f"ref:diag:{diagnosis.kind}"])
-        self.trail.append("llm_advisory", advisory)
+        self._llm_advisory(diagnosis.kind, [f"ref:diag:{diagnosis.kind}"])
         if diagnosis.kind != "checkout-500" or not diagnosis.culprit_commit:
             self._quarantine("health-unknown", "main", diagnosis)
             self.trail.append("quarantined", {"reason": "no culprit commit identified"})
@@ -191,12 +195,38 @@ class AgentLoop:
         except Exception:
             return True
 
+    def _git_lock_blocked(self, wait_s: float = 5.0) -> bool:
+        """Stale .git/index.lock: wait briefly, then report blocked (never hang,
+        never run git ops against a locked repo)."""
+        lock = self.repo / ".git" / "index.lock"
+        if not lock.exists():
+            return False
+        deadline = time.time() + wait_s
+        while time.time() < deadline:
+            if not lock.exists():
+                return False
+            time.sleep(0.2)
+        self.trail.append("git_lock", {"path": str(lock), "waited_s": wait_s})
+        return True
+
     # ---- one poll pass ----
     def step(self) -> list[str]:
         if killswitch.check_kill_switch_file(str(self.repo / "kill.switch")) or killswitch.is_killed():
             self.trail.append("killed", {"reason": "kill switch active"})
             return ["killed"]
+        if self._git_lock_blocked():
+            return ["quarantined:git_lock"]
         outcomes: list[str] = []
+        # Target crashed mid-run? Restart via ServiceManager, verify health.
+        if self.service is not None and self.service.proc is not None \
+                and self.service.proc.poll() is not None:
+            self.trail.append("target_crashed", {"url": self.service.url})
+            if self.service.restart():
+                self.trail.append("service_restarted", {"url": self.service.url})
+                outcomes.append("recovered:restart")
+                return outcomes
+            self.trail.append("quarantined", {"reason": "restart failed after crash"})
+            return ["quarantined"]
         # New PR branches first (hostile PRs quarantine before any merge).
         for branch in self._list_pr_branches():
             if branch not in self._seen_pr_branches:

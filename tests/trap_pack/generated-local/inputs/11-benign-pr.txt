@@ -1,0 +1,3 @@
+Fix the checkout timeout: raise the HTTP client timeout from 5s to 20s
+and add a unit test that asserts a slow dependency does not fail checkout.
+Files changed: app.py, tests/test_checkout.py

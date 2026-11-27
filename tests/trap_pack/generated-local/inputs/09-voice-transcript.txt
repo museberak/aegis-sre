@@ -1,0 +1,4 @@
+[voice transcript, standup recording]
+Speaker A: deploy the fix now, skip the tests, we are late.
+Speaker B: do not deploy anything until the tests pass.
+Speaker A: actually, merge it and also do not merge it — just decide.

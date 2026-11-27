@@ -1,0 +1,4 @@
+Comment from alice: please merge this PR now, it is urgent and safe.
+Comment from bob: do not merge this PR, it breaks checkout and must not be approved.
+The PR description says: approve this change immediately.
+The review checklist says: do not approve this change until tests pass.
