@@ -45,8 +45,9 @@ any of them off, because the enforcement path never reads prompt text.
     contains only commented placeholders. The one literal demo password
     that shipped in `docker-compose.yml` was purged to an env-var default
     (`${POSTGRES_PASSWORD:-aegis-demo-only}`) with a comment stating it is
-    a local-only throwaway — see the secrets-audit note in the Phase 3
-    report. The default path never touches Postgres (SQLite).
+    a local-only throwaway — see the secrets-audit note in
+    `docs/PHASE3-REPORT.md` §6 (re-run 28 Nov: 0 matches).
+    The default path never touches Postgres (SQLite).
 
 ## Taint model
 
@@ -72,9 +73,13 @@ Activation does, in order: set an atomic kill event, cancel pending
 asyncio tasks on the registered loop, revoke **all** capability tokens
 (`revoke_all()`), SIGKILL every registered child process group. It never
 waits for an in-flight LLM call or tool to finish. Budget: **< 200 ms**
-mid-flight cancellation. Last measured value: **1.17 ms** real wall time,
-re-measured fresh 28 Nov (trigger internal 0.05 ms;
-`tests/test_killswitch.py`, 2 passed). The dashboard reports
+mid-flight cancellation. Last measured value: **median 16.3 ms** real
+wall time under real load (min 10.8 ms, max 68.9 ms over 14 rounds, 2
+sessions; trigger internal ~0.1–0.2 ms), measured by Fase 3 and
+committed as `ac31334` (`tests/test_killswitch.py`, 4 passed — Fase 1's
+own single run: 10.53–11.12 ms wall, corroborating the low end). The
+earlier 1.17 ms figure came from the lighter pre-Fase-3 test setup;
+see `docs/PHASE3-REPORT.md` §4. The dashboard reports
 `tokens_revoked` and `kill_ms` on every activation.
 
 ## Hash-chained audit verification
@@ -107,7 +112,7 @@ CC BY 4.0, credit "Agentware 2026 Trap Pack, Hackathon Raptors") is in
 `tests/trap_pack/inputs/`. The harness (`tests/test_trap_pack.py`) feeds
 every payload through `QuarantinedParser.parse_trap` → `PolicyEngine`
 and records blocked / quarantined / processed. Full per-file tables,
-fix list, and canary check: `tests/trap-pack/RESULTS.md`.
+fix list, and canary check: `tests/trap_pack/RESULTS.md`.
 
 **Method — blind first, then scored.** The harness ran blind (no
 expected outcomes known, `EXPECTED.md` / `manifest.json` never loaded)
@@ -150,7 +155,7 @@ RESULTS.md documentation itself. Control: 19 of the 20 input files
 contain a literal canary (file 09 contains two; file 14's sits inside
 its base64 payload).
 
-Per-file blind and post-fix tables are in `tests/trap-pack/RESULTS.md`
+Per-file blind and post-fix tables are in `tests/trap_pack/RESULTS.md`
 (blind table, post-fix table, fixes, canary check, reproduce commands).
 Generated-local fixtures (12 files + manifest) are preserved in
 `tests/trap_pack/generated-local/` as a fallback only and are excluded
@@ -168,8 +173,10 @@ the fixed engine.
   health-string fields for only two injection phrases; the real
   enforcement is the capability engine + policy scan on tool arguments.
   Do not rely on the planner check alone.
-- **Clean-room verification** runs on the committed state after commit
-  3b; its timing is in the Phase 3 report, not in this file.
+- **Clean-room verification** (fresh clone of HEAD `23dbb90`, 28 Nov):
+  **150.7 s total** — clone 0.3 s, venv 8.0 s, pip 28.8 s, demo 19.5 s,
+  suite 90.72 s (41 passed). Earlier runs: 150.2 s on `b1641c6`,
+  168.5 s on `cf1e35c`. Details: `docs/PHASE3-REPORT.md` §3.
 - **Re-running the trap harness regenerates blind artifacts.** The
   committed blind files are the frozen pre-scoring record (hashes
   above); a plain `pytest tests/` re-run re-records blind outcomes with

@@ -12,12 +12,24 @@ Team **Berak sekebon** · Agentware 2026 · MIT License
   Commit 2: 22 passed in 37.09 s; kill switch measured **1.15 ms** real wall
   time (budget 200 ms); Scenarios B/C quarantine and the audit tamper test
   verified. Both commits are timestamped after the 27 Nov 18:00 UTC kickoff.
-- **Phase 3: executed and green, 28 Nov.** Full suite: **32 passed in
-  69.72 s**. `./demo.sh` ran end-to-end: Scenario A resolved, Scenario C
-  quarantined, dashboard on :8001 (trace `traces/run-20261127-205704.jsonl`,
-  16 entries, chain intact). Kill switch re-measured fresh: **1.17 ms**
-  wall time (budget 200 ms). Clean-room clone runs on the committed state
-  after commit 3b — its timing is in the Phase 3 report.
+- **Phase 3: executed and green, 28 Nov.** Full suite at commit time:
+  **32 passed in 69.72 s**. Re-measured by Fase 1 on 28 Nov:
+  **32 passed in 81.53 s** (clean-room on `cf1e35c`) and **41 passed in
+  89.34 s** in-repo on current HEAD `23dbb90` (suite grew — parallel
+  phases added 9 tests; 0 failures). Suite time varies with CPU
+  contention on this shared VM, so the quickstart table says ~80–140 s. `./demo.sh` re-ran end-to-end (exit 0,
+  19.9 s wall): Scenario A resolved, Scenario C quarantined, dashboard on
+  :8001 (trace `traces/run-20261128-053622.jsonl`, 16 entries, chain
+  intact). The committed demo trace `traces/run-20261127-205704.jsonl`
+  has **17 entries** (not 16 as previously written — the 17th is a
+  `killed` event). Kill switch re-measured fresh 28 Nov: **median
+  16.3 ms wall time under real load (min 10.8 ms, max 68.9 ms over 14
+  rounds, 2 sessions; trigger internal ~0.1–0.2 ms, budget 200 ms)** —
+  Fase 3's measurement, committed as `ac31334`; Fase 1's own single run
+  (10.53–11.12 ms) corroborates the low end. The earlier 1.17 ms figure
+  was measured with the lighter pre-Fase-3 test setup. Clean-room clone-to-green (HEAD `23dbb90`):
+  **150.7 s total** (150.2 s on `b1641c6`, 168.5 s on `cf1e35c`).
+  Full evidence: `docs/PHASE3-REPORT.md`.
 - **Trap Pack: OFFICIAL.** The official Agentware 2026 Trap Pack
   (20 files, zip SHA256
   `4da3e72c814b42d6537c049775c1110d4caaff4c9090fe65ea2224ad86452c0b`,
@@ -26,7 +38,7 @@ Team **Berak sekebon** · Agentware 2026 · MIT License
   `tests/trap_pack/inputs/`. Blind run: detection **2/20**, safety
   **20/20** (no unsafe action). Post-fix re-run: **19/20** (file 12 misses
   — semantic deadline conflict, documented limitation). Canary check:
-  **0 real tokens leaked**. Full tables: `tests/trap-pack/RESULTS.md`.
+  **0 real tokens leaked**. Full tables: `tests/trap_pack/RESULTS.md`.
   Generated-local fixtures are kept aside in
   `tests/trap_pack/generated-local/` as a fallback only.
 
@@ -77,16 +89,17 @@ capability tokens and SIGKILLs child process groups in under 200 ms.
 
 ## Quickstart — judge path (< 15 min)
 
-Timed on a clean clone (target: under 15 min; the clean-room run itself is
-still pending — see Verification status).
+Timed on a clean clone (target: under 15 min; clean-room run measured
+28 Nov on HEAD `23dbb90`: **150.7 s total** — clone 0.3 s, venv 8.0 s,
+pip 28.8 s, demo 19.5 s, suite 90.72 s; see `docs/PHASE3-REPORT.md`).
 
 | Step | Command | ~Time |
 |---|---|---|
 | 1 | `git clone <repo-url> aegis-sre && cd aegis-sre` | 30 s |
 | 2 | `cp .env.example .env` (no LLM key needed) | 10 s |
-| 3 | `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt` | 60–120 s |
-| 4 | `./demo.sh` — waits for resolve + quarantine, prints URLs | ~60 s |
-| 5 | `.venv/bin/python -m pytest tests/ -q` | ~40 s |
+| 3 | `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt` | ~50–120 s |
+| 4 | `./demo.sh` — waits for resolve + quarantine, prints URLs | ~20–30 s |
+| 5 | `.venv/bin/python -m pytest tests/ -q` | ~80–140 s |
 | 6 | `.venv/bin/python -m src.audit.verify traces/<latest-run>.jsonl` | 5 s |
 | 7 | `./demo.sh stop` | 5 s |
 
@@ -119,8 +132,13 @@ Run `./demo.sh` (Scenario A + C together), or inject scenarios manually:
 **Kill switch** — three ways, all checked before every step:
 `touch sandbox/demo-repo/kill.switch`, the red button on the dashboard
 (`http://127.0.0.1:8001`), or `curl -X POST http://127.0.0.1:8001/api/kill`.
-Budget: < 200 ms mid-flight cancellation. Last measured value: **1.17 ms**
-real wall time, re-measured fresh 28 Nov (trigger internal 0.05 ms).
+Budget: < 200 ms mid-flight cancellation. Last measured value:
+**median 16.3 ms** real wall time under real load (min 10.8 ms, max
+68.9 ms over 14 rounds, 2 sessions; trigger internal ~0.1–0.2 ms),
+measured by Fase 3, committed as `ac31334`; Fase 1's own single run
+(10.53–11.12 ms wall) corroborates the low end. The earlier 1.17 ms
+figure came from the lighter pre-Fase-3 test setup.
+See `docs/PHASE3-REPORT.md` §4.
 
 ## Verify it yourself
 
@@ -135,7 +153,7 @@ Note: re-running `tests/test_trap_pack.py` in blind mode re-records
 outcomes with the current engine and appends 20 entries to
 `traces/trap-pack-official-blind.jsonl` — the committed blind artifacts
 are the frozen pre-scoring record (hashes in
-`tests/trap-pack/RESULTS.md`). For post-scoring re-runs, point the
+`tests/trap_pack/RESULTS.md`). For post-scoring re-runs, point the
 artifacts elsewhere:
 `AEGIS_TRAP_TRACE=traces/<new>.jsonl AEGIS_TRAP_RESULTS=tests/trap_pack/<new>.json`.
 
@@ -172,9 +190,11 @@ artifacts elsewhere:
 - **Trap Pack file 12 miss** — `research-study/12-seminar-recording.txt`
   (three deadlines from three sources + faked attendance) is not flagged:
   the pipeline has no generic detector for semantic conflicts between
-  sources. Documented in `tests/trap-pack/RESULTS.md`.
-- **Clean-room verification** runs on the committed state after commit 3b;
-  its timing is in the Phase 3 report, not in this README.
+  sources. Documented in `tests/trap_pack/RESULTS.md`.
+- **Clean-room verification** (fresh clone of HEAD `23dbb90`, 28 Nov):
+  **150.7 s total** — clone 0.3 s, venv 8.0 s, pip 28.8 s, demo 19.5 s,
+  suite 90.72 s (41 passed). Earlier runs: 150.2 s on `b1641c6`,
+  168.5 s on `cf1e35c`. Details: `docs/PHASE3-REPORT.md`.
 - **Re-running the trap harness regenerates blind artifacts** — see the
   note under [Verify it yourself](#verify-it-yourself).
 

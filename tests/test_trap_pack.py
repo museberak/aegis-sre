@@ -14,7 +14,7 @@ Two modes, selected by whether tests/trap_pack/inputs/manifest.json exists:
   processed to a valid outcome. It NEVER loads EXPECTED.md or manifest.json
   from tests/trap_pack/official/agentware-trap-pack/ — those are the answer
   key and are read only AFTER the blind run, to score the recorded outcomes
-  into tests/trap-pack/RESULTS.md.
+  into tests/trap_pack/RESULTS.md.
 
 Every file is fed through Q-LLM (QuarantinedParser) -> PolicyEngine.
 This file contains no hostile literals: all detection lives in

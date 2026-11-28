@@ -159,4 +159,4 @@ AEGIS_TRAP_RESULTS=tests/trap_pack/postfix_results.json \
 Note: re-running the blind command appends a second set of 20 entries
 to the blind trace (the hash chain resumes and stays valid) and rewrites
 `blind_results.json`. The committed blind artifacts are the first run;
-their SHA256 hashes are recorded in the Phase 3 report.
+their SHA256 hashes are recorded in `docs/PHASE3-REPORT.md` §5.
