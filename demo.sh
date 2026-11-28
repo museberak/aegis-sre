@@ -13,7 +13,7 @@
 # STATUS: VERIFIED 2026-11-28 — ./demo.sh run green end-to-end after the
 # ServiceManager Path.resolve() fix: Scenario A resolved, Scenario C
 # quarantined, dashboard on :8001, checkout canary 404 (healthy).
-# Trace: traces/run-20261127-205704.jsonl (16 entries, chain intact).
+# Trace: traces/run-20261127-205704.jsonl (17 entries, chain intact).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

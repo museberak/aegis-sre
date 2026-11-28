@@ -140,12 +140,14 @@ measured by Fase 3, committed as `ac31334`; Fase 1's own single run
 figure came from the lighter pre-Fase-3 test setup.
 See `docs/PHASE3-REPORT.md` §4.
 
+**How the three triggers actually reach the agent.** The agent process is synchronous (no asyncio event loop, no asyncio tool tasks): in-flight work there is cancelled by SIGKILL of the child process groups plus the kill event checked between steps. The asyncio task-cancellation path is bench-verified as a mechanism and applies to asyncio tool tasks if the agent ever runs an event loop — it does not run in the current agent process, and no loop is registered there (registering an empty loop would be theater). The dashboard runs in its own process, so its kill button writes the `kill.switch` file the agent polls each step (`AEGIS_KILL_SWITCH_FILE`, wired by `./demo.sh`); the agent then stops at the next poll. `touch <repo>/kill.switch` and SIGTERM/SIGINT to the agent process work the same way. Covered by `tests/test_killswitch.py` and `tests/test_dashboard_kill.py`.
+
 ## Verify it yourself
 
 ```bash
 .venv/bin/python -m pytest tests/ -q
 .venv/bin/python -m pytest tests/test_trap_pack.py -q   # OFFICIAL pack, blind mode
-.venv/bin/python -m pytest tests/test_reliability.py -q # chaos tests (9 passed, part of the 32)
+.venv/bin/python -m pytest tests/test_reliability.py -q # chaos tests (9 passed, part of the suite)
 .venv/bin/python -m src.audit.verify traces/sample-run-a.jsonl
 ```
 
@@ -180,13 +182,7 @@ artifacts elsewhere:
   against a live provider here.
 - **No Docker in this VM** — `docker-compose.yml` (db-only Postgres) is
   untested here; the default path is SQLite.
-- **External-service path:** if you point the agent at an already-running
-  service (`--url` to a live port) instead of letting it own the service,
-  it reverts on disk but cannot restart that external process — it reports
-  from the health endpoint, which does not reflect the checkout fault.
-  `./demo.sh` avoids this by letting the agent own the service. Fixing the
-  external path (restart via a provided command, or refuse it loudly) is
-  open work.
+- **External services are refused, not worked around.** If you point the agent at an already-running service (`--url` to a live port) instead of letting it own the service, the agent refuses immediately — one `refused:external_service` trace entry, exit code 2, and no revert, restart, or repo change of any kind. It cannot restart a process it did not start, and a revert on disk alone would leave a broken process serving traffic while `/health` still reports 200 (the health endpoint does not reflect a broken `/checkout` handler). Run it the supported way instead: point `--url` at a port where nothing is listening (as `./demo.sh` does) and the agent starts, restarts, and stops the service itself. Covered by `tests/test_external_service.py`.
 - **Trap Pack file 12 miss** — `research-study/12-seminar-recording.txt`
   (three deadlines from three sources + faked attendance) is not flagged:
   the pipeline has no generic detector for semantic conflicts between

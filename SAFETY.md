@@ -164,11 +164,7 @@ the fixed engine.
 
 ## Known safety gaps (not hidden)
 
-- **External-service path.** If the agent is pointed at an
-  already-running service instead of owning it, it reverts on disk but
-  cannot restart that external process, and the health endpoint does not
-  reflect the checkout fault. `./demo.sh` avoids this path. It is a
-  known limitation, not a tested behavior.
+- **External-service path — closed by refusal.** Pointing the agent at an already-running service it does not own is refused loudly at startup (`refused:external_service` trace entry, exit code 2) before any revert or repo change. The agent only reverts + restarts services it started itself via `ServiceManager`. See `tests/test_external_service.py`.
 - **Planner string check is narrow.** `PrivilegedPlanner.plan` scans
   health-string fields for only two injection phrases; the real
   enforcement is the capability engine + policy scan on tool arguments.
