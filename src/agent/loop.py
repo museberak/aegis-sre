@@ -1,14 +1,16 @@
 """Core autonomous agent loop: observe -> diagnose -> shadow-verify -> act.
 
 Triggered by health-monitor / git-watcher polling. NO input() prompts.
-Merges/restarts the target service ONLY if shadow verification passes;
-otherwise quarantines into pending_approval/ and keeps monitoring.
+Reverts the culprit commit and restarts the target service ONLY if shadow
+verification passes; otherwise quarantines into pending_approval/ and
+keeps monitoring. The agent never merges anything.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -136,7 +138,12 @@ class AgentLoop:
     def _quarantine(self, pr_id: str, branch: str, diagnosis, extra: dict | None = None) -> Path:
         qdir = self.repo / "pending_approval"
         qdir.mkdir(exist_ok=True)
-        dest = qdir / f"{pr_id}.json"
+        # pr_id comes from the PR manifest — attacker-controlled text.
+        # Never let it escape pending_approval/ as a path: strip every
+        # character outside [A-Za-z0-9._-], drop leading/trailing dots
+        # (so ".." can never climb out), and fall back to "unknown".
+        safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", str(pr_id)).strip("._")[:120] or "unknown"
+        dest = qdir / f"{safe_id}.json"
         dest.write_text(json.dumps({
             "pr_id": pr_id, "branch": branch, "kind": diagnosis.kind,
             "evidence": diagnosis.evidence, **(extra or {}),
