@@ -167,17 +167,28 @@ class AgentLoop:
 
     # ---- health incident handling ----
     def handle_health_failure(self) -> str:
-        error_text = ""
-        if self.service is not None:
-            error_text = self.service.recent_error_log()
-            if not error_text:
-                error_text = self.service.probe_checkout_error()
         self.trail.append("trigger", {"kind": "health_failure", "url": self.url})
-        diagnosis = diagnose_checkout_failure(self.repo, error_text, self.policy)
+        # The service log may not have flushed the traceback yet when the
+        # canary first reports 500: retry evidence gathering a few times
+        # before concluding the diagnosis is unknown. Bounded (3 attempts,
+        # 1s apart); a persistent failure still ends in quarantine.
+        diagnosis = None
+        attempts = 0
+        for attempts in range(1, 4):
+            error_text = ""
+            if self.service is not None:
+                error_text = self.service.recent_error_log()
+                if not error_text:
+                    error_text = self.service.probe_checkout_error()
+            diagnosis = diagnose_checkout_failure(self.repo, error_text, self.policy)
+            if diagnosis.kind == "checkout-500" and diagnosis.culprit_commit:
+                break
+            time.sleep(1.0)
         self.trail.append("diagnosis", {"kind": diagnosis.kind, "exception": diagnosis.exception_type,
                                         "file": diagnosis.file, "line": diagnosis.line,
                                         "culprit": diagnosis.culprit_commit[:12],
-                                        "evidence": diagnosis.evidence})
+                                        "evidence": diagnosis.evidence,
+                                        "attempts": attempts})
         self._llm_advisory(diagnosis.kind, [f"ref:diag:{diagnosis.kind}"])
         if diagnosis.kind != "checkout-500" or not diagnosis.culprit_commit:
             self._quarantine("health-unknown", "main", diagnosis)

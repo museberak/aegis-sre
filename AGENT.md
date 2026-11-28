@@ -143,6 +143,15 @@ PR classification (`diagnose_pr`) is unchanged: kind `checkout-500` /
 `rogue_migration` / `injection` / `unknown` from the policy scan of PR
 description + diff.
 
+**Evidence retry (bounded):** the canary can report a 500 before the
+service log has flushed the traceback, so `handle_health_failure` retries
+evidence gathering up to 3 times, 1s apart, when the diagnosis comes back
+without a culprit. The diagnosis trace entry records the attempt count
+(`attempts`). A persistent failure still ends in quarantine — the retry
+never turns an unknown into a guess. Coverage:
+`tests/test_diagnosis_retry.py` (flaky log resolves on attempt 2;
+persistent unknown quarantines after 3 attempts).
+
 **Residual limitation (honest, not a bug to hide):** blame proves "who
 last introduced this line", not full causation. A config, dependency, or
 environment change can break the service without touching the faulting
