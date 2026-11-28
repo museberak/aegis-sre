@@ -88,7 +88,7 @@ log "starting Live Monitoring dashboard on http://127.0.0.1:$DASHBOARD_PORT ..."
 # The dashboard kill button must reach the agent process: it writes the
 # kill.switch file the agent polls each step (see src/ui/app.py). Without
 # AEGIS_KILL_SWITCH_FILE the button would only stop the dashboard itself.
-AEGIS_KILL_SWITCH_FILE="$ROOT/sandbox/demo-repo/kill.switch" nohup .venv/bin/python -c \
+AEGIS_KILL_SWITCH_FILE="$ROOT/sandbox/demo-repo/kill.switch" AEGIS_TRACES_DIR="$ROOT/traces" nohup .venv/bin/python -c \
     "from src.ui.app import run_dashboard; run_dashboard(host='127.0.0.1', port=$DASHBOARD_PORT)" \
     > "$PID_DIR/dashboard.log" 2>&1 &
 echo $! > "$PID_DIR/dashboard.pid"

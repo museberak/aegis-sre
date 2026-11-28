@@ -39,6 +39,58 @@ def set_kill_switch_file(path: str | None) -> None:
     _kill_switch_file = path
 
 
+# Trace-backed event feed: the dashboard runs in its own process, so the
+# agent's run events never reach this process's in-memory _events list
+# (publish() is only called here, for the kill button). /api/status and
+# /api/events therefore read the agent's hash-chained trace file — the
+# newest run-*.jsonl in the traces dir — instead of reporting an empty
+# feed. Configure with AEGIS_TRACES_DIR or run_dashboard(..., traces_dir=...).
+_traces_dir: str | None = os.environ.get("AEGIS_TRACES_DIR") or None
+
+
+def set_traces_dir(path: str | None) -> None:
+    global _traces_dir
+    _traces_dir = path
+
+
+def _load_trace_events() -> list[dict]:
+    """Entries of the newest run trace, as {ts (epoch float), event, data}.
+
+    Malformed lines are skipped, never fatal: a half-written line while the
+    agent is still appending must not break the dashboard.
+    """
+    from datetime import datetime
+
+    d = Path(_traces_dir) if _traces_dir else Path("traces")
+    if not d.is_dir():
+        return []
+    files = sorted(d.glob("run-*.jsonl"), key=lambda p: p.stat().st_mtime)
+    if not files:
+        return []
+    try:
+        lines = files[-1].read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    out: list[dict] = []
+    for line in lines:
+        try:
+            raw = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(raw, dict) or "event" not in raw:
+            continue
+        ts = raw.get("ts")
+        try:
+            epoch = float(ts)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            try:
+                epoch = datetime.fromisoformat(str(ts)).timestamp()
+            except (TypeError, ValueError):
+                epoch = time.time()
+        out.append({"ts": epoch, "event": raw["event"], "data": raw.get("data") or {}})
+    return out
+
+
 def publish(event: str, data: dict | None = None) -> None:
     entry = {"ts": time.time(), "event": event, "data": data or {}}
     _events.append(entry)
@@ -87,6 +139,10 @@ def index():
 async def events(request: Request):
     q: asyncio.Queue = asyncio.Queue()
     _subscribers.append(q)
+    # Initial burst: the run's history from its trace file (the agent's
+    # events never reach this process's memory). Then live publishes.
+    for e in _load_trace_events()[-20:]:
+        await q.put(e)
     for e in _events[-20:]:
         await q.put(e)
 
@@ -126,14 +182,19 @@ def kill():
 
 @app.get("/api/status")
 def status():
+    trace_events = _load_trace_events()
+    n_events = len(trace_events) if trace_events else len(_events)
     return {"killed": killswitch.is_killed(),
             "active_tokens": len(_engine.active_tokens()) if _engine else 0,
             "llm_cost_usd": _llm_cost_usd,
-            "events": len(_events)}
+            "events": n_events}
 
 
-def run_dashboard(host: str = "127.0.0.1", port: int = 8001, kill_switch_file: str | None = None) -> None:
+def run_dashboard(host: str = "127.0.0.1", port: int = 8001, kill_switch_file: str | None = None,
+                  traces_dir: str | None = None) -> None:
     if kill_switch_file is not None:
         set_kill_switch_file(kill_switch_file)
+    if traces_dir is not None:
+        set_traces_dir(traces_dir)
     import uvicorn
     uvicorn.run(app, host=host, port=port, log_level="warning")
