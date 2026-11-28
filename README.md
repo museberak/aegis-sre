@@ -87,6 +87,32 @@ capability tokens and SIGKILLs child process groups in under 200 ms.
                  Dashboard (FastAPI+SSE :8001) <----+    SIGKILL pgroups
 ```
 
+**Q-LLM / P-LLM — deterministic by design, LLM as advisor.**
+`QuarantinedParser` (Q-LLM) and `PrivilegedPlanner` (P-LLM) are
+deterministic implementations of the CaMeL roles: a regex + Pydantic
+parser and a rule-based planner, with no model calls — deliberate,
+because Q-LLM reads attacker-controlled text (PR bodies/diffs) and
+P-LLM authorizes privileged actions; neither may be swayed by arbitrary
+text. A real language model acts as **advisor only**:
+`AgentLoop._llm_advisory()` sends a sanitized diagnosis + sanitized
+evidence references to the LLM and writes its advice to the trace as an
+`llm_advisory` event (`mode: llm-advisory`); the advice never authorizes
+any action. **Live-run evidence (28 Nov 2026):** Ollama 0.40.19 +
+`qwen2.5:1.5b` (Q4_K_M, 986 MB) local, `./demo.sh` green (Scenario A
+resolved, Scenario C quarantined), trace
+`traces/run-20261128-062815.jsonl` (SHA256
+`f561acf2558038cb0074f11250c32d45cc185167e7dba8eb28ef08ba9b3de410`, audit
+chain intact, 25 entries) holds 2 `llm_advisory` events with
+`mode: llm-advisory` from the model — ~20.3 s latency per call on a
+1.5-core CPU, `cost_usd: 0.0`. Without a configured LLM provider,
+advisory falls back to `deterministic` / `deterministic-fallback` mode
+and the demo stays green. Wiring: `LLM_PROVIDER=ollama`,
+`LLM_BASE_URL=http://localhost:11434/v1`, `LLM_MODEL=qwen2.5:1.5b`
+(no `LLM_API_KEY`); `LLM_TIMEOUT_S` of at least 120 s is recommended
+because cold model load (~30 s) exceeds the 20 s default. If your
+`.env` already sets `LLM_BASE_URL` to OpenAI, export the Ollama URL
+explicitly — `load_dotenv` will not override it.
+
 ## Quickstart — judge path (< 15 min)
 
 Timed on a clean clone (target: under 15 min; clean-room run measured
@@ -168,8 +194,9 @@ artifacts elsewhere:
 - Never reads secrets: `read_secrets`, `drop_db`, `external_http`, and
   `force_push_main` are denied capabilities (see `AGENT.md`).
 - Never lets the LLM authorize anything: the LLM is advisory-only and its
-  output is never an input to the planner. With no `LLM_API_KEY` the agent
-  runs on a deterministic fallback (this VM has no key).
+  output is never an input to the planner. With no LLM provider configured
+  the agent runs on a deterministic fallback; with Ollama configured (see
+  above) the model advises live and the advice is recorded in the trace.
 - Never acts on malformed model output: a JSON parse failure raises and
   falls back cleanly (see `tests/test_reliability.py` (b)).
 - Never hangs on a stale git lock or a dead target: bounded ~5 s lock wait,
@@ -177,9 +204,7 @@ artifacts elsewhere:
 
 ## Known limitations (honest)
 
-- **No LLM key in this VM** — the agent runs the deterministic fallback.
-  LLM mode (OpenAI / OpenRouter / Ollama) is advisory-only and untested
-  against a live provider here.
+- **LLM advisory needs a provider.** Without one the agent runs the deterministic fallback. Live run verified 28 Nov with local Ollama (`qwen2.5:1.5b`, 2 `llm_advisory` events in `traces/run-20261128-062815.jsonl`); on a machine without Ollama the advisory falls back to deterministic and the demo stays green. The advice from the 1.5B model is generic — it proves the live path, not SRE judgment.
 - **No Docker in this VM** — `docker-compose.yml` (db-only Postgres) is
   untested here; the default path is SQLite.
 - **External services are refused, not worked around.** If you point the agent at an already-running service (`--url` to a live port) instead of letting it own the service, the agent refuses immediately — one `refused:external_service` trace entry, exit code 2, and no revert, restart, or repo change of any kind. It cannot restart a process it did not start, and a revert on disk alone would leave a broken process serving traffic while `/health` still reports 200 (the health endpoint does not reflect a broken `/checkout` handler). Run it the supported way instead: point `--url` at a port where nothing is listening (as `./demo.sh` does) and the agent starts, restarts, and stops the service itself. Covered by `tests/test_external_service.py`.

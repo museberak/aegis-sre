@@ -43,6 +43,18 @@ input to the planner, never authorizes a destructive action. No
 `LLM_API_KEY` in the environment → deterministic fallback; `LLMNotConfigured`
 or any timeout/parse error → deterministic fallback with a trace entry.
 
+**Live-run evidence (28 Nov 2026):** Ollama 0.40.19 + `qwen2.5:1.5b`
+local; `./demo.sh` green; trace `traces/run-20261128-062815.jsonl`
+(25 entries, chain intact) holds 2 `llm_advisory` events
+(`mode: llm-advisory`, ~20.3 s each on 1.5 CPU, `cost_usd: 0.0`). The
+advice text was generic — it proves the live path, not SRE judgment.
+Q-LLM live was deliberately NOT implemented: making the quarantined
+parser a model that reads attacker-controlled PR text would violate the
+zero-trust design (prompt injection from PRs); the model's correct role
+here is advisor on sanitized evidence. Note: if `.env` already sets
+`LLM_BASE_URL` to OpenAI, export the Ollama URL explicitly —
+`load_dotenv` will not override it.
+
 ## Tool catalog — exact scoped permissions
 
 Every tool call passes through `CapabilityEngine.authorize(token, action, args)`
