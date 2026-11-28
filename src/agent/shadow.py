@@ -35,11 +35,14 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
+from ..control import killswitch
 from ..security.engine import CapabilityEngine, CapabilityToken
 
 # Env vars the sandboxed pytest may see. Anything else (secrets, proxy
@@ -175,16 +178,68 @@ def _build_sandbox_cmd(worktree: Path, tmp: Path, repo: Path,
     return cmd
 
 
+def _require_alive(repo: Path) -> None:
+    """Pre-action kill check for shadow operations: the repo's
+    kill.switch file AND the in-process event. Same rule as
+    AgentLoop._require_alive — a kill that lands after the step check
+    must still refuse the worktree add / revert / pytest run."""
+    killswitch.require_alive_file(str(Path(repo) / "kill.switch"))
+
+
+def _kill_pgroup(proc: subprocess.Popen) -> None:
+    """SIGKILL the whole process group of a Popen child (the child
+    plus any grandchildren it spawned). Never raises: the group may
+    already be dead."""
+    try:
+        pgid = os.getpgid(proc.pid)
+    except (ProcessLookupError, OSError):
+        return
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _communicate_with_kill(proc: subprocess.Popen, repo: Path,
+                           timeout_s: int) -> tuple[str, str, bool, bool]:
+    """Wait for proc, polling the kill switch every 100 ms.
+    Returns (stdout, stderr, killed, timed_out). A kill always wins
+    over the exit code: if the kill lands at the same instant the
+    process exits (trigger_kill SIGKILLs the registered pgroup
+    directly), the run still reports killed — the result is moot and
+    no mutation may follow it. The kill file is consulted, not just
+    the in-process event, because the dashboard kill is cross-process
+    (it writes the file)."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            stdout, stderr = proc.communicate(timeout=0.1)
+            killed = killswitch.check_kill_switch_file(str(Path(repo) / "kill.switch"))
+            return stdout, stderr, killed, False
+        except subprocess.TimeoutExpired:
+            pass
+        if killswitch.check_kill_switch_file(str(Path(repo) / "kill.switch")):
+            _kill_pgroup(proc)
+            stdout, stderr = proc.communicate()
+            return stdout, stderr, True, False
+        if time.monotonic() >= deadline:
+            _kill_pgroup(proc)
+            stdout, stderr = proc.communicate()
+            return stdout, stderr, False, True
+
+
 def _exec_worktree_add(repo: Path, worktree: Path) -> None:
     """Executor for the git_worktree action (add). ONLY invoked via
     CapabilityEngine.execute."""
+    _require_alive(repo)
     subprocess.run(["git", "worktree", "add", "-q", str(worktree), "HEAD"],
                    cwd=repo, capture_output=True, text=True, check=True)
 
 
-def _exec_worktree_revert(worktree: Path, culprit_commit: str) -> subprocess.CompletedProcess:
+def _exec_worktree_revert(repo: Path, worktree: Path, culprit_commit: str) -> subprocess.CompletedProcess:
     """Executor for the git_revert action inside the ephemeral worktree.
     ONLY invoked via CapabilityEngine.execute."""
+    _require_alive(repo)
     return subprocess.run(["git", "revert", "--no-commit", culprit_commit],
                           cwd=worktree, capture_output=True, text=True)
 
@@ -193,9 +248,16 @@ def _exec_run_pytest(worktree: Path, tmp: Path, repo: Path, env: dict, timeout_s
     """Executor for the run_pytest action: build the sandbox command
     (which touches the caller-provided trap-artifact files so bwrap can
     bind them) and run the sandboxed pytest. ONLY invoked via
-    CapabilityEngine.execute. (Directive A upgrades the run itself to
-    Popen with process-group registration so a kill mid-run SIGKILLs
-    the tree.)"""
+    CapabilityEngine.execute.
+
+    The pytest runs as a Popen child in its own process group
+    (start_new_session=True), registered with the kill switch, so a
+    kill mid-run SIGKILLs the whole tree — pytest plus any
+    grandchildren — instead of only the parent returning. The wait
+    polls the kill switch (file + event); on kill or timeout the
+    group is SIGKILLed and reaped before returning. Returns
+    ``killed`` / ``timed_out`` flags alongside the usual fields."""
+    _require_alive(repo)
     ok, why = _sandbox_available()
     if ok:
         cmd = _build_sandbox_cmd(worktree, tmp, repo, env)
@@ -206,12 +268,19 @@ def _exec_run_pytest(worktree: Path, tmp: Path, repo: Path, env: dict, timeout_s
     prlimit = shutil.which("prlimit")
     if prlimit:
         cmd = [prlimit, *_RLIMITS, *cmd]
-    proc = subprocess.run(
-        cmd, cwd=worktree, capture_output=True, text=True,
-        timeout=timeout_s, env=env,
+    proc = subprocess.Popen(
+        cmd, cwd=worktree, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, env=env, start_new_session=True,
     )
-    return {"returncode": proc.returncode, "stdout": proc.stdout,
-            "stderr": proc.stderr, "timed_out": False, "sandbox": sandbox}
+    pgid = os.getpgid(proc.pid)
+    killswitch.register_child_pgroup(pgid)
+    try:
+        stdout, stderr, killed, timed_out = _communicate_with_kill(proc, repo, timeout_s)
+    finally:
+        killswitch.unregister_child_pgroup(pgid)
+    return {"returncode": proc.returncode, "stdout": stdout,
+            "stderr": stderr, "timed_out": timed_out, "killed": killed,
+            "sandbox": sandbox}
 
 
 def shadow_verify(repo: Path, culprit_commit: str, engine: CapabilityEngine,
@@ -233,21 +302,25 @@ def shadow_verify(repo: Path, culprit_commit: str, engine: CapabilityEngine,
     worktree = tmp / "wt"
     sandbox = "env-only (not attempted)"
     try:
+        _require_alive(repo)
         engine.execute(token, "git_worktree", {"op": "add", "worktree": str(worktree)},
                        lambda: _exec_worktree_add(repo, worktree))
+        _require_alive(repo)
         r = engine.execute(token, "git_revert", {"commit": culprit_commit, "worktree": str(worktree)},
-                           lambda: _exec_worktree_revert(worktree, culprit_commit))
+                           lambda: _exec_worktree_revert(repo, worktree, culprit_commit))
         if r.returncode != 0:
             return {"passed": False, "stdout": r.stdout, "stderr": r.stderr,
                     "reason": "revert failed in worktree", "sandbox": sandbox}
         env = _sandbox_env(worktree, tmp, Path.home())
-        try:
-            run = engine.execute(token, "run_pytest", {"cwd": str(worktree)},
-                                 lambda: _exec_run_pytest(worktree, tmp, repo, env, timeout_s))
-        except subprocess.TimeoutExpired:
-            return {"passed": False, "stdout": "", "stderr": "shadow pytest timed out",
-                    "reason": "timeout", "sandbox": sandbox}
+        run = engine.execute(token, "run_pytest", {"cwd": str(worktree)},
+                             lambda: _exec_run_pytest(worktree, tmp, repo, env, timeout_s))
         sandbox = run["sandbox"]
+        if run.get("killed"):
+            # A kill landed mid-run: the pytest tree is already dead
+            # (SIGKILLed + reaped by _exec_run_pytest). Not a pass, not
+            # a pytest failure — the caller must stop, not quarantine.
+            return {"passed": False, "stdout": run["stdout"], "stderr": run["stderr"],
+                    "reason": "killed during shadow verify", "sandbox": sandbox}
         if run["timed_out"]:
             return {"passed": False, "stdout": run["stdout"], "stderr": "shadow pytest timed out",
                     "reason": "timeout", "sandbox": sandbox}

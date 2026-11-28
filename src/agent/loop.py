@@ -152,11 +152,23 @@ class AgentLoop:
         diff = _git(self.repo, "diff", f"main...{branch}").stdout
         return pr, diff
 
+    def _require_alive(self) -> None:
+        """Pre-action kill check (Directive A): the repo's kill.switch
+        file AND the in-process event, immediately before a mutation.
+        The step-level check is not enough — a dashboard kill writes
+        the file mid-run (during diagnosis retries or a 120 s shadow
+        run), after the step check already passed. Called before every
+        engine.execute(...) call AND at the start of every _exec_*
+        helper, so a kill that lands between the execute check and the
+        mutation itself still refuses it."""
+        killswitch.require_alive_file(str(self.repo / "kill.switch"))
+
     def _exec_write_quarantine(self, pr_id: str, branch: str, diagnosis, extra: dict | None = None) -> Path:
         """Executor for the write_quarantine action: sanitized quarantine
         write. ONLY invoked via CapabilityEngine.execute (see
         tests/test_engine_sole_executor.py) — never called directly from
         a decision path."""
+        self._require_alive()
         qdir = self.repo / "pending_approval"
         qdir.mkdir(exist_ok=True)
         safe_id = _sanitize_quarantine_id(pr_id)
@@ -180,6 +192,7 @@ class AgentLoop:
         the culprit commit. ONLY invoked via CapabilityEngine.execute.
         (Checkout failure is ignored exactly as before: the revert's
         return code is what the caller checks.)"""
+        self._require_alive()
         _git(self.repo, "checkout", "-q", "main")
         return _git(self.repo, "revert", "--no-edit", commit)
 
@@ -187,6 +200,7 @@ class AgentLoop:
         """Executor for the restart_target action: restart the owned
         service and verify health. ONLY invoked via
         CapabilityEngine.execute."""
+        self._require_alive()
         if self.service is None:
             return _health_ok(self.url)
         self.service.restart()
@@ -195,6 +209,7 @@ class AgentLoop:
     def _exec_start_target(self) -> None:
         """Executor for the start_target action: start the owned
         service. ONLY invoked via CapabilityEngine.execute."""
+        self._require_alive()
         self.service.start()
 
     def _diff_files(self, branch: str) -> list[str]:
@@ -232,6 +247,7 @@ class AgentLoop:
                 self.trail.append("policy_block", {"pr_id": pr_id, "hits": verdict.hits,
                                                    "violation": str(exc)})
             try:
+                self._require_alive()
                 dest = self.engine.execute(
                     self.token, "write_quarantine", {"branch": branch},
                     lambda: self._exec_write_quarantine(
@@ -279,6 +295,7 @@ class AgentLoop:
         # no restart, no quarantine write after the trigger point.
         try:
             if diagnosis.kind != "checkout-500" or not diagnosis.culprit_commit:
+                self._require_alive()
                 self.engine.execute(
                     self.token, "write_quarantine", {"branch": "main"},
                     lambda: self._exec_write_quarantine("health-unknown", "main", diagnosis))
@@ -287,22 +304,30 @@ class AgentLoop:
             plan = self.planner.plan(goal="restore checkout service", health={"status": "down"},
                                       diagnosis="checkout-500", target_ref="ref:diag:culprit")
             self.trail.append("plan", {"steps": [s.action.value for s in plan.steps]})
+            # The shadow run takes up to 120 s; a kill can land during
+            # it, after the step check passed. Check before starting it,
+            # and shadow_verify itself reports a mid-run kill instead of
+            # a pass/fail.
+            self._require_alive()
             result = shadow_verify(self.repo, diagnosis.culprit_commit, self.engine, self.token)
             self.trail.append("shadow_verify", {"passed": result["passed"], "reason": result["reason"],
                                                 "sandbox": result.get("sandbox")})
             if not result["passed"]:
+                self._require_alive()
                 self.engine.execute(
                     self.token, "write_quarantine", {"branch": "main"},
                     lambda: self._exec_write_quarantine("health-shadow-fail", "main", diagnosis))
                 self.trail.append("quarantined", {"reason": "shadow verification failed"})
                 return "quarantined"
             # Real revert on main, then restart — both via the engine.
+            self._require_alive()
             r = self.engine.execute(
                 self.token, "git_revert", {"commit": diagnosis.culprit_commit},
                 lambda: self._exec_git_revert(diagnosis.culprit_commit))
             if r.returncode != 0:
                 self.trail.append("quarantined", {"reason": f"git revert failed: {r.stderr[:200]}"})
                 return "quarantined"
+            self._require_alive()
             healthy = self.engine.execute(
                 self.token, "restart_target", {},
                 lambda: self._exec_restart_target())
@@ -365,6 +390,7 @@ class AgentLoop:
             if self.service is not None and self.service.proc is not None \
                     and self.service.proc.poll() is not None:
                 self.trail.append("target_crashed", {"url": self.service.url})
+                self._require_alive()
                 if self.engine.execute(self.token, "restart_target", {},
                                       lambda: self._exec_restart_target()):
                     self.trail.append("service_restarted", {"url": self.service.url})
@@ -402,6 +428,7 @@ class AgentLoop:
                     self._refuse_external_service()
                 else:
                     self.service = ServiceManager(self.repo)
+                    self._require_alive()
                     self.engine.execute(self.token, "start_target", {},
                                         lambda: self._exec_start_target())
                     self.url = self.service.url

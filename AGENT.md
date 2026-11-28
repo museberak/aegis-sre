@@ -117,9 +117,23 @@ untrusted data is a symbolic `ref:` handle or quarantine.
 
 ```
 step():
-  1. kill switch? -> ["killed"], stop.
+  1. kill switch? -> ["killed"], stop. (File + in-process event.)
   2. .git/index.lock present? bounded wait (~5 s); still locked
      -> ["quarantined:git_lock"] + trace entry. Never deletes the lock.
+  Pre-action kill check (Directive A): the step check is not enough —
+  a kill can land mid-run (during diagnosis retries or a 120 s shadow
+  run). Every mutation is preceded by `AgentLoop._require_alive()`
+  (kill.switch file + event) immediately before the
+  `engine.execute(...)` call, and again at the start of the `_exec_*`
+  helper itself. A kill during shadow_verify SIGKILLs the pytest
+  process group (Popen + `start_new_session`, registered with the kill
+  switch) and returns `reason: "killed during shadow verify"`; the
+  caller then stops instead of quarantining. Coverage:
+  `tests/test_killswitch_enforcement.py` (kill before PR quarantine /
+  health run / crash restart / service start; kill landing during
+  shadow_verify via stub and via file; kill during a 30 s shadow
+  pytest — event and file variants — proving the pytest group is
+  really dead).
   3. target process dead? -> trace "target_crashed";
      `engine.execute(restart_target)`; healthy -> ["recovered:restart"];
      restart fails -> ["quarantined"]. A kill or a refused capability

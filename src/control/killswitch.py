@@ -70,6 +70,17 @@ def require_alive() -> None:
         raise KillSwitchTriggered("kill switch active: mutation refused")
 
 
+def require_alive_file(path: str = "kill.switch") -> None:
+    """Raise KillSwitchTriggered unless alive, consulting the kill
+    file FIRST and then the in-process event. The dashboard kill is
+    cross-process: it writes the file, it does not set this process's
+    event — so a mutation that only checks the event would run after
+    a dashboard kill. Call this immediately before every mutation
+    (see AgentLoop._require_alive); the file read is one stat call."""
+    check_kill_switch_file(path)
+    require_alive()
+
+
 def check_kill_switch_file(path: str = "kill.switch") -> bool:
     if os.path.exists(path):
         trigger_kill(source=f"file:{path}")
