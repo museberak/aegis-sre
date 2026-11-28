@@ -179,7 +179,11 @@ def test_git_lock_cleared_mid_wait_proceeds(tmp_path):
 def _kill_service_proc(service: ServiceManager) -> None:
     assert service.proc is not None and service.proc.poll() is None
     os.killpg(os.getpgid(service.proc.pid), signal.SIGKILL)
-    deadline = time.monotonic() + 5
+    # 30 s, not 5: on a loaded/shared-CPU machine the test process may
+    # not be scheduled to reap the dead child for seconds after SIGKILL.
+    # (One clean-room failure, 28 Nov 2026, was this deadline expiring
+    # under 3-way parallel load; the test itself was not wrong.)
+    deadline = time.monotonic() + 30
     while service.proc.poll() is None and time.monotonic() < deadline:
         time.sleep(0.05)
     assert service.proc.poll() is not None, "target process survived SIGKILL"
