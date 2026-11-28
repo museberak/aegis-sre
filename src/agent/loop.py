@@ -187,7 +187,8 @@ class AgentLoop:
                                   diagnosis="checkout-500", target_ref="ref:diag:culprit")
         self.trail.append("plan", {"steps": [s.action.value for s in plan.steps]})
         result = shadow_verify(self.repo, diagnosis.culprit_commit, self.engine, self.token)
-        self.trail.append("shadow_verify", {"passed": result["passed"], "reason": result["reason"]})
+        self.trail.append("shadow_verify", {"passed": result["passed"], "reason": result["reason"],
+                                            "sandbox": result.get("sandbox")})
         if not result["passed"]:
             self._quarantine("health-shadow-fail", "main", diagnosis)
             self.trail.append("quarantined", {"reason": "shadow verification failed"})

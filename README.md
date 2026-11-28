@@ -56,8 +56,10 @@ commit by causal attribution — the full traceback path resolved against
 the repo, then `git blame` on the fault line at the deployed HEAD,
 ancestor-checked, and only accepted when that commit's own diff introduced
 the raising line — shadow-verifies a revert in an ephemeral worktree
-(revert + full `pytest`), and only then reverts on `main` and restarts the
-service. A hostile or rogue PR branch is quarantined into
+(revert + full `pytest`, run sandboxed — bubblewrap mount sandbox +
+private network namespace + env allowlist, proven by
+`tests/test_shadow_isolation.py`), and only then reverts on `main` and
+restarts the service. A hostile or rogue PR branch is quarantined into
 `pending_approval/` before anything is merged. Every decision is appended
 to a hash-chained audit trail. A kill switch (file, dashboard button,
 SIGTERM/SIGINT) revokes all capability tokens and SIGKILLs child process
@@ -132,6 +134,41 @@ and the demo stays green. Wiring: `LLM_PROVIDER=ollama`,
 because cold model load (~30 s) exceeds the 20 s default. If your
 `.env` already sets `LLM_BASE_URL` to OpenAI, export the Ollama URL
 explicitly — `load_dotenv` will not override it.
+
+### Shadow sandbox
+
+Shadow verification runs the repo's own (untrusted) tests, so the
+`pytest` subprocess is contained, not trusted:
+
+- **Env allowlist only** — fixed PATH, `PYTHONPATH`=worktree,
+  `DATABASE_URL` (sqlite inside the worktree), sandbox-private
+  HOME/TMPDIR. No secrets, proxy vars, or agent sockets are inherited.
+- **Bubblewrap mount sandbox** — whole filesystem read-only, fresh
+  `/dev`, `/proc`, `/dev/shm`, `/tmp`; only the shadow tmp dir (the
+  worktree) is writable. The operator's home, `/root`, and the real
+  repo dir are masked; the venv is re-exposed read-only.
+- **Private network namespace** — loopback up (the suite's own
+  in-process test servers need it), no external route, no DNS.
+- **Resource limits** — 4 GiB address space, 115 s CPU, 256 MiB max
+  file, 512 fds, under the 120 s wall timeout.
+- **Honest fallback** — if the bwrap/unshare pre-flight fails, the run
+  falls back to env-allowlist-only and the trace records
+  `sandbox=env-only (<reason>)`; it never claims sandboxing it does
+  not have. As a non-root user bwrap fails on this VM, so a non-root
+  agent gets env-only.
+
+Measured 28 Nov 2026 through the real `shadow_verify()` path: before
+the fix all four adversarial probes leaked (env secrets visible,
+writes outside the worktree succeeded, TCP/DNS egress worked, host
+`~/.ssh` key and repo `.env` readable; 41 passed + 4 failed in
+114.47 s); after the fix the same probes pass and the full run is
+45 passed (+ 4 skipped isolation probes, which only assert inside the
+sandbox) in ~88 s, `sandbox=bwrap+netns`. Residual exposure:
+world-readable system files stay readable; `/tmp` inside the sandbox
+is private scratch that vanishes with it; no syscall filtering
+(seccomp), so a test can still fork/exec binaries in the read-only
+image and burn CPU up to the rlimits. Full detail: `SAFETY.md` §
+"Shadow sandbox — isolation".
 
 ## Quickstart — judge path (< 15 min)
 

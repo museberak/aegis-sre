@@ -162,6 +162,72 @@ Generated-local fixtures (12 files + manifest) are preserved in
 from the official results; they still pass 12/12 in expected mode with
 the fixed engine.
 
+## Shadow sandbox — isolation (P2, 28 Nov 2026)
+
+**Measured, not claimed.** The shadow pytest subprocess runs untrusted
+repo tests. Baseline (old `src/agent/shadow.py`, parent env inherited
+whole) leaked on all four adversarial vectors, measured through the
+real `shadow_verify()` path (throwaway clone, fake secret planted in
+the parent env, fake-secret canary file in `$HOME`, 114.47 s run,
+41 passed + 4 failed):
+
+- (a) env: full parent env visible, incl. the planted fake secret,
+  proxy vars, and agent sockets.
+- (b) writes: succeeded in `$HOME`, `/etc`, and the real repo dir.
+- (c) network: TCP to 8.8.8.8:53 and DNS for example.com both succeeded.
+- (d) reads: planted `$HOME` canary (34 B), real repo `.env` (72 B),
+  and `~/.ssh/id_ed25519` (387 B) all readable.
+
+**What now runs** (`src/agent/shadow.py`, proven by
+`tests/test_shadow_isolation.py` — the same 4 probes through the same
+path, post-fix: **45 passed in 88.05 s, `sandbox=bwrap+netns`**):
+
+- Env allowlist only: fixed PATH, PYTHONPATH=worktree, DATABASE_URL
+  (sqlite inside the worktree), HOME/TMPDIR sandbox-private, LANG,
+  PYTHONNOUSERSITE, sandbox marker vars, and the two `AEGIS_TRAP_*`
+  artifact paths if the caller set them. PWD is set to the sandbox cwd
+  by the launcher chain; `PYTEST_CURRENT_TEST` / `PYTEST_VERSION` are
+  set by pytest itself at runtime — none of the three is a host leak.
+- bubblewrap 0.9.0 mount sandbox: whole FS read-only, fresh /dev,
+  /proc, /dev/shm, /tmp; only the shadow tmp dir (the worktree) is
+  writable, plus the two trap-artifact files when absolute. The real
+  home is replaced by an empty tmpfs remounted read-only (a plain tmpfs
+  mask would still be writable inside the sandbox); /root and the real
+  repo dir are masked with a read-only bind of an empty dir; the venv
+  is re-exposed read-only so the interpreter keeps working.
+- Private network namespace (`unshare -Urn`): loopback is brought up
+  (the suite's own in-process test servers bind 127.0.0.1) but there
+  is no external route and no DNS — egress fails.
+- `prlimit`: 4 GiB address space, 115 s CPU (under the 120 s wall
+  timeout), 256 MiB max file, 512 fds.
+- Fallback: if the bwrap/unshare pre-flight fails, the run falls back
+  to env-allowlist-only and the result reports
+  `sandbox=env-only (<reason>)` — it never claims sandboxing it does
+  not have. As a non-root user bwrap fails on this VM (`setting up uid
+  map: Permission denied`), so a non-root agent gets env-only.
+
+**Residual exposure (honest):**
+
+- World-readable system files (e.g. `/etc/passwd`) stay readable
+  under the read-only bind — they carry no secrets, but a test can
+  read them.
+- `/tmp` inside the sandbox is a private tmpfs: writable scratch that
+  vanishes with the sandbox. A test can write there but cannot reach
+  the host `/tmp`.
+- No syscall filtering (no seccomp): a test can still fork, exec
+  binaries present in the read-only image, and burn CPU up to the
+  rlimits. Exhaustion beyond the rlimits is bounded by the 120 s
+  timeout, not eliminated.
+- Proven on this VM only (bwrap 0.9.0, kernel allows unprivileged user
+  namespaces, `bwrap --unshare-net` itself is broken here — loopback
+  setup inside it fails — so the net namespace comes from `unshare
+  -Urn`). On a machine without working bwrap/unshare the run degrades
+  to env-only and says so.
+- The 120 s shadow timeout is tight for the full suite: baseline
+  shadow runs took 107–115 s and one attempt timed out at 120 s. A
+  slower machine can time out shadow verification even when the suite
+  would pass.
+
 ## Known safety gaps (not hidden)
 
 - **External-service path — closed by refusal.** Pointing the agent at an already-running service it does not own is refused loudly at startup (`refused:external_service` trace entry, exit code 2) before any revert or repo change. The agent only reverts + restarts services it started itself via `ServiceManager`. See `tests/test_external_service.py`.
