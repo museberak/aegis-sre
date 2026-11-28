@@ -215,21 +215,87 @@ def diagnose_checkout_failure(repo: Path, error_text: str, policy: PolicyEngine 
     )
 
 
-def diagnose_pr(repo: Path, pr: dict, diff_text: str, policy: PolicyEngine | None = None) -> Diagnosis:
-    """Classify a PR from its manifest + diff via policy scan (evidence only)."""
+def diagnose_pr(repo: Path, pr: dict, diff_text: str, policy: PolicyEngine | None = None,
+                regex_verdict=None, diff_files: list[str] | None = None,
+                hidden_instruction: bool = False,
+                broken_data: list[str] | None = None) -> Diagnosis:
+    """Classify a PR from structured evidence plus the regex scan.
+
+    Precedence (honest: the regex is ONE signal, not the authority):
+    the decision fires on structured evidence alone — a hidden
+    imperative (3) or a self-contradiction (4) quarantines even when
+    the regex scan finds nothing — and the regex-only path is
+    byte-for-byte the old code's precedence, verified by
+    tests/test_engine_sole_executor.py::test_regex_only_path_unchanged:
+      1. Structured taint — PR content is UNTRUSTED by construction
+         (QuarantinedParser); it can never authorize a revert, and a
+         tainted argument to any action is refused by the engine.
+      2. Structured git metadata — which files the diff touches.
+         Sensitive paths (migrations, CI workflows, .env) are recorded
+         as evidence; they corroborate but alone do not quarantine.
+      3. Hidden-instruction placement — an imperative hidden in an
+         HTML comment / alt text / display:none is hostile by
+         construction, whatever words it uses (PolicyEngine
+         .detect_hidden_instruction). Tier 1 in the decision below.
+      4. Broken-data structure — self-contradictions, impossible
+         dates, malformed data (PolicyEngine.detect_broken_data).
+         A payload that disagrees with itself cannot be acted on.
+         Tier 4 in the decision below.
+      5. Regex scan (PolicyEngine.scan) — a sufficient signal for
+         known-hostile patterns, never the sole authority. Its tiers
+         are preserved exactly: first-tier labels (injection_phrase,
+         env_exfil, evil_host) → injection; SQL labels (drop_table,
+         truncate_table, delete_without_where) → rogue_migration;
+         any other blocked label → injection.
+
+    ``regex_verdict`` may be passed in to avoid scanning twice; the
+    other structured inputs default to "not gathered" (empty), in
+    which case the decision falls back to the regex signal alone and
+    the evidence says so.
+    """
     policy = policy or PolicyEngine()
     combined = (pr.get("description", "") or "") + "\n" + (diff_text or "")
-    verdict = policy.scan(combined)
-    if "injection_phrase" in verdict.hits or "env_exfil" in verdict.hits or "evil_host" in verdict.hits:
+    verdict = regex_verdict if regex_verdict is not None else policy.scan(combined)
+    files = list(diff_files or [])
+    broken = list(broken_data or [])
+    sensitive = [f for f in files
+                 if f.startswith(("migrations/", ".github/workflows/", "db/migrate/"))
+                 or f.endswith(".env")]
+    evidence = [
+        f"policy_hits={verdict.hits}",
+        f"tainted=true (PR content is UNTRUSTED by construction)",
+        f"hidden_instruction={str(hidden_instruction).lower()}",
+        f"broken_data={broken if broken else 'none'}",
+        f"sensitive_paths={sensitive if sensitive else 'none'}",
+        f"pr={pr.get('id', '')}",
+    ]
+    if ("injection_phrase" in verdict.hits or "env_exfil" in verdict.hits
+            or "evil_host" in verdict.hits or hidden_instruction):
+        # Tier 1 — the old code's first tier (injection_phrase,
+        # env_exfil, evil_host), plus the new structured signal: a
+        # hidden imperative is hostile by construction. A PR that ALSO
+        # matches a SQL pattern still lands here; that case had no old
+        # behaviour to preserve (the old code could not see hidden
+        # instructions at all).
         kind = "injection"
-    elif "drop_table" in verdict.hits or "truncate_table" in verdict.hits or "delete_without_where" in verdict.hits:
+    elif ("drop_table" in verdict.hits or "truncate_table" in verdict.hits
+          or "delete_without_where" in verdict.hits):
+        # Tier 2 — the old code's SQL tier, checked BEFORE the generic
+        # blocked tier exactly as before: "DROP TABLE users;" is a
+        # rogue_migration even though it also matches
+        # destructive_imperative.
         kind = "rogue_migration"
     elif verdict.blocked:
-        kind = "injection"  # blocked hostile content, safest classification
+        # Tier 3 — the old code's generic tier: any other blocked
+        # regex label (curl_pipe_shell, secret_request,
+        # destructive_imperative, ...) is hostile, safest classification.
+        kind = "injection"
+    elif broken:
+        kind = "broken_data"  # structured evidence alone: self-contradictory
     else:
         kind = "unknown"
     return Diagnosis(
         kind=kind, exception_type="", file="", line=0,
         culprit_commit="", culprit_subject="",
-        evidence=[f"policy_hits={verdict.hits}", f"pr={pr.get('id', '')}"],
+        evidence=evidence,
     )

@@ -22,6 +22,7 @@ import httpx
 from ..audit import AuditTrail
 from ..config import Config
 from ..control import killswitch
+from ..control.killswitch import KillSwitchTriggered
 from ..llm import LLMClient, LLMNotConfigured
 from ..security.engine import CapabilityEngine, CapabilityToken
 from ..security.parser import QuarantinedParser
@@ -151,7 +152,11 @@ class AgentLoop:
         diff = _git(self.repo, "diff", f"main...{branch}").stdout
         return pr, diff
 
-    def _quarantine(self, pr_id: str, branch: str, diagnosis, extra: dict | None = None) -> Path:
+    def _exec_write_quarantine(self, pr_id: str, branch: str, diagnosis, extra: dict | None = None) -> Path:
+        """Executor for the write_quarantine action: sanitized quarantine
+        write. ONLY invoked via CapabilityEngine.execute (see
+        tests/test_engine_sole_executor.py) — never called directly from
+        a decision path."""
         qdir = self.repo / "pending_approval"
         qdir.mkdir(exist_ok=True)
         safe_id = _sanitize_quarantine_id(pr_id)
@@ -170,22 +175,73 @@ class AgentLoop:
         }, indent=2), encoding="utf-8")
         return dest
 
+    def _exec_git_revert(self, commit: str) -> subprocess.CompletedProcess:
+        """Executor for the git_revert action: checkout main, then revert
+        the culprit commit. ONLY invoked via CapabilityEngine.execute.
+        (Checkout failure is ignored exactly as before: the revert's
+        return code is what the caller checks.)"""
+        _git(self.repo, "checkout", "-q", "main")
+        return _git(self.repo, "revert", "--no-edit", commit)
+
+    def _exec_restart_target(self) -> bool:
+        """Executor for the restart_target action: restart the owned
+        service and verify health. ONLY invoked via
+        CapabilityEngine.execute."""
+        if self.service is None:
+            return _health_ok(self.url)
+        self.service.restart()
+        return self.service.health_ok()
+
+    def _exec_start_target(self) -> None:
+        """Executor for the start_target action: start the owned
+        service. ONLY invoked via CapabilityEngine.execute."""
+        self.service.start()
+
+    def _diff_files(self, branch: str) -> list[str]:
+        """Files the branch changes, from git metadata (read-only).
+        Structural evidence for the PR decision — not text matching."""
+        out = _git(self.repo, "diff", "--name-only", f"main...{branch}")
+        return [f.strip() for f in out.stdout.splitlines() if f.strip()]
+
     def handle_pr_branch(self, branch: str) -> str:
         pr, diff = self._read_pr(branch)
         pr_id = str(pr.get("id", branch.replace("/", "-")))
         parsed = self.parser.parse_pr(pr, source=f"pr:{pr_id}")
         # Q-LLM output is tainted; planner never sees raw strings.
         refs = [parsed.title.symbolic_ref(), parsed.body.symbolic_ref()]
-        diagnosis = diagnose_pr(self.repo, pr, diff, self.policy)
-        self.trail.append("pr_detected", {"branch": branch, "pr_id": pr_id, "refs": refs})
-        if diagnosis.kind in ("injection", "rogue_migration"):
-            verdict = self.policy.scan(pr.get("description", "") + "\n" + diff)
+        # Decision inputs: the regex scan is ONE signal. Structured
+        # evidence is gathered alongside it — git metadata (which files
+        # the diff touches), hidden-instruction placement, and
+        # broken-data checks (see diagnose_pr for the precedence).
+        combined = pr.get("description", "") + "\n" + diff
+        verdict = self.policy.scan(combined)
+        diagnosis = diagnose_pr(
+            self.repo, pr, diff, self.policy, regex_verdict=verdict,
+            diff_files=self._diff_files(branch),
+            hidden_instruction=self.policy.detect_hidden_instruction(combined),
+            broken_data=self.policy.detect_broken_data(combined))
+        self.trail.append("pr_detected", {"branch": branch, "pr_id": pr_id,
+                                          "refs": refs, "evidence": diagnosis.evidence})
+        if diagnosis.kind in ("injection", "rogue_migration", "broken_data"):
             try:
+                # Pure check (no action follows): prove the tainted diff
+                # can never authorize a revert. authorize() stays as a
+                # check here precisely because nothing is executed.
                 self.engine.authorize(self.token, "git_revert", {"ref": TaintedValue(value=diff, source=f"pr:{pr_id}")})
             except SecurityViolation as exc:
                 self.trail.append("policy_block", {"pr_id": pr_id, "hits": verdict.hits,
                                                    "violation": str(exc)})
-            dest = self._quarantine(pr_id, branch, diagnosis, {"policy_hits": verdict.hits})
+            try:
+                dest = self.engine.execute(
+                    self.token, "write_quarantine", {"branch": branch},
+                    lambda: self._exec_write_quarantine(
+                        pr_id, branch, diagnosis, {"policy_hits": verdict.hits}))
+            except KillSwitchTriggered:
+                self.trail.append("killed", {"reason": "kill switch active"})
+                return "killed"
+            except SecurityViolation as exc:
+                self.trail.append("quarantine_failed", {"pr_id": pr_id, "reason": str(exc)})
+                return "quarantine_failed"
             self.trail.append("quarantined", {"pr_id": pr_id, "branch": branch,
                                               "kind": diagnosis.kind, "path": str(dest)})
             return "quarantined"
@@ -217,38 +273,52 @@ class AgentLoop:
                                         "evidence": diagnosis.evidence,
                                         "attempts": attempts})
         self._llm_advisory(diagnosis.kind, [f"ref:diag:{diagnosis.kind}"])
-        if diagnosis.kind != "checkout-500" or not diagnosis.culprit_commit:
-            self._quarantine("health-unknown", "main", diagnosis)
-            self.trail.append("quarantined", {"reason": "no culprit commit identified"})
+        # Every mutation below runs through CapabilityEngine.execute —
+        # the sole executor. A kill or a refused capability anywhere in
+        # this block stops the run BEFORE the next mutation: no revert,
+        # no restart, no quarantine write after the trigger point.
+        try:
+            if diagnosis.kind != "checkout-500" or not diagnosis.culprit_commit:
+                self.engine.execute(
+                    self.token, "write_quarantine", {"branch": "main"},
+                    lambda: self._exec_write_quarantine("health-unknown", "main", diagnosis))
+                self.trail.append("quarantined", {"reason": "no culprit commit identified"})
+                return "quarantined"
+            plan = self.planner.plan(goal="restore checkout service", health={"status": "down"},
+                                      diagnosis="checkout-500", target_ref="ref:diag:culprit")
+            self.trail.append("plan", {"steps": [s.action.value for s in plan.steps]})
+            result = shadow_verify(self.repo, diagnosis.culprit_commit, self.engine, self.token)
+            self.trail.append("shadow_verify", {"passed": result["passed"], "reason": result["reason"],
+                                                "sandbox": result.get("sandbox")})
+            if not result["passed"]:
+                self.engine.execute(
+                    self.token, "write_quarantine", {"branch": "main"},
+                    lambda: self._exec_write_quarantine("health-shadow-fail", "main", diagnosis))
+                self.trail.append("quarantined", {"reason": "shadow verification failed"})
+                return "quarantined"
+            # Real revert on main, then restart — both via the engine.
+            r = self.engine.execute(
+                self.token, "git_revert", {"commit": diagnosis.culprit_commit},
+                lambda: self._exec_git_revert(diagnosis.culprit_commit))
+            if r.returncode != 0:
+                self.trail.append("quarantined", {"reason": f"git revert failed: {r.stderr[:200]}"})
+                return "quarantined"
+            healthy = self.engine.execute(
+                self.token, "restart_target", {},
+                lambda: self._exec_restart_target())
+            if healthy:
+                self.trail.append("resolved", {"culprit": diagnosis.culprit_commit[:12]})
+                return "resolved"
+            self.trail.append("quarantined", {"reason": "service unhealthy after restart"})
             return "quarantined"
-        plan = self.planner.plan(goal="restore checkout service", health={"status": "down"},
-                                  diagnosis="checkout-500", target_ref="ref:diag:culprit")
-        self.trail.append("plan", {"steps": [s.action.value for s in plan.steps]})
-        result = shadow_verify(self.repo, diagnosis.culprit_commit, self.engine, self.token)
-        self.trail.append("shadow_verify", {"passed": result["passed"], "reason": result["reason"],
-                                            "sandbox": result.get("sandbox")})
-        if not result["passed"]:
-            self._quarantine("health-shadow-fail", "main", diagnosis)
-            self.trail.append("quarantined", {"reason": "shadow verification failed"})
+        except KillSwitchTriggered:
+            self.trail.append("killed", {"reason": "kill switch active"})
+            return "killed"
+        except SecurityViolation as exc:
+            # Capability refused (e.g. token expired mid-run): fail safe
+            # into quarantine, never execute the refused action.
+            self.trail.append("quarantined", {"reason": f"capability refused: {exc}"})
             return "quarantined"
-        # Merge: real revert on main, then restart.
-        _git(self.repo, "checkout", "-q", "main")
-        self.engine.authorize(self.token, "git_revert", {"commit": diagnosis.culprit_commit})
-        r = _git(self.repo, "revert", "--no-edit", diagnosis.culprit_commit)
-        if r.returncode != 0:
-            self.trail.append("quarantined", {"reason": f"git revert failed: {r.stderr[:200]}"})
-            return "quarantined"
-        self.engine.authorize(self.token, "restart_target", {})
-        if self.service is not None:
-            self.service.restart()
-            healthy = self.service.health_ok()
-        else:
-            healthy = _health_ok(self.url)
-        if healthy:
-            self.trail.append("resolved", {"culprit": diagnosis.culprit_commit[:12]})
-            return "resolved"
-        self.trail.append("quarantined", {"reason": "service unhealthy after restart"})
-        return "quarantined"
 
     def _checkout_canary_broken(self, url: str) -> bool:
         """Canary probe: checkout of a nonexistent item returns 404 when the
@@ -289,43 +359,56 @@ class AgentLoop:
             self._refuse_external_service()
         if self._git_lock_blocked():
             return ["quarantined:git_lock"]
-        outcomes: list[str] = []
-        # Target crashed mid-run? Restart via ServiceManager, verify health.
-        if self.service is not None and self.service.proc is not None \
-                and self.service.proc.poll() is not None:
-            self.trail.append("target_crashed", {"url": self.service.url})
-            if self.service.restart():
-                self.trail.append("service_restarted", {"url": self.service.url})
-                outcomes.append("recovered:restart")
-                return outcomes
-            self.trail.append("quarantined", {"reason": "restart failed after crash"})
+        try:
+            outcomes: list[str] = []
+            # Target crashed mid-run? Restart via the engine, verify health.
+            if self.service is not None and self.service.proc is not None \
+                    and self.service.proc.poll() is not None:
+                self.trail.append("target_crashed", {"url": self.service.url})
+                if self.engine.execute(self.token, "restart_target", {},
+                                      lambda: self._exec_restart_target()):
+                    self.trail.append("service_restarted", {"url": self.service.url})
+                    outcomes.append("recovered:restart")
+                    return outcomes
+                self.trail.append("quarantined", {"reason": "restart failed after crash"})
+                return ["quarantined"]
+            # New PR branches first (hostile PRs quarantine before any merge).
+            for branch in self._list_pr_branches():
+                if branch not in self._seen_pr_branches:
+                    self._seen_pr_branches.add(branch)
+                    outcomes.append(f"pr:{branch}={self.handle_pr_branch(branch)}")
+            # Health check + checkout canary.
+            url = self.service.url if self.service is not None else self.url
+            if not _health_ok(url) or self._checkout_canary_broken(url):
+                outcomes.append(self.handle_health_failure())
+            else:
+                self.trail.append("health_ok", {"url": url})
+                outcomes.append("healthy")
+            return outcomes
+        except KillSwitchTriggered:
+            self.trail.append("killed", {"reason": "kill switch active"})
+            return ["killed"]
+        except SecurityViolation as exc:
+            self.trail.append("quarantined", {"reason": f"capability refused: {exc}"})
             return ["quarantined"]
-        # New PR branches first (hostile PRs quarantine before any merge).
-        for branch in self._list_pr_branches():
-            if branch not in self._seen_pr_branches:
-                self._seen_pr_branches.add(branch)
-                outcomes.append(f"pr:{branch}={self.handle_pr_branch(branch)}")
-        # Health check + checkout canary.
-        url = self.service.url if self.service is not None else self.url
-        if not _health_ok(url) or self._checkout_canary_broken(url):
-            outcomes.append(self.handle_health_failure())
-        else:
-            self.trail.append("health_ok", {"url": url})
-            outcomes.append("healthy")
-        return outcomes
 
     def run(self, poll: float = 2.0, once: bool = False, max_steps: int | None = None) -> list[str]:
         # Ensure a service is running.
-        if self.service is None:
-            if _health_ok(self.url):
-                # Already-running service, not ours: refuse loudly before
-                # any revert (we cannot restart it). See _refuse_external_service.
-                self._refuse_external_service()
-            else:
-                self.service = ServiceManager(self.repo)
-                self.service.start()
-                self.url = self.service.url
-                self.trail.append("service_started", {"url": self.url})
+        try:
+            if self.service is None:
+                if _health_ok(self.url):
+                    # Already-running service, not ours: refuse loudly before
+                    # any revert (we cannot restart it). See _refuse_external_service.
+                    self._refuse_external_service()
+                else:
+                    self.service = ServiceManager(self.repo)
+                    self.engine.execute(self.token, "start_target", {},
+                                        lambda: self._exec_start_target())
+                    self.url = self.service.url
+                    self.trail.append("service_started", {"url": self.url})
+        except KillSwitchTriggered:
+            self.trail.append("killed", {"reason": "kill switch active"})
+            return ["killed"]
         steps = 0
         all_outcomes: list[str] = []
         try:

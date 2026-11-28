@@ -55,6 +55,21 @@ def is_killed() -> bool:
     return _kill_event.is_set()
 
 
+class KillSwitchTriggered(Exception):
+    """Raised when a mutation is attempted after the kill switch fired.
+
+    Mutations must check this immediately before they run (see
+    CapabilityEngine.execute): a kill that lands mid-run must leave no
+    mutation after the trigger point.
+    """
+
+
+def require_alive() -> None:
+    """Raise KillSwitchTriggered unless the agent is still alive."""
+    if is_killed():
+        raise KillSwitchTriggered("kill switch active: mutation refused")
+
+
 def check_kill_switch_file(path: str = "kill.switch") -> bool:
     if os.path.exists(path):
         trigger_kill(source=f"file:{path}")

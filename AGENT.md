@@ -57,15 +57,32 @@ here is advisor on sanitized evidence. Note: if `.env` already sets
 
 ## Tool catalog — exact scoped permissions
 
-Every tool call passes through `CapabilityEngine.authorize(token, action, args)`
-(`src/security/engine.py`) BEFORE it runs. Tokens are time-bound (600 s
+`CapabilityEngine.execute(token, action, args, executor)`
+(`src/security/engine.py`) is the SOLE executor of mutating actions:
+every git revert, service restart/start, pytest run, worktree change
+and quarantine write runs through it. `execute()` (1) refuses when the
+kill switch is active, (2) checks the token capability and argument
+policy via `authorize()`, (3) invokes the executor, (4) records the
+execution. `authorize()` remains as a pure check for call sites that
+must prove an action would be refused without performing it (the PR
+path's tainted-argument demonstration). Nothing outside `execute()`
+performs a mutation — pinned by the AST test in
+`tests/test_engine_sole_executor.py`. Tokens are time-bound (600 s
 default), issued per run, and revoked wholesale by the kill switch.
+Cleanup is exempt by design and documented: the shadow worktree
+remove in a `finally` block, `shutil.rmtree(tmp)`,
+`ServiceManager.stop()`, and the append-only audit trail must run
+even after a kill (which revokes the token, so `execute()` would
+refuse them).
 
 | Action | Allowed? | Scope / notes |
 |---|---|---|
 | `git_revert` | yes | One commit hash only; the hash comes from causal diagnosis (git blame on the fault line at the deployed HEAD, ancestor-checked), never from untrusted text. Tainted args are rejected with `SecurityViolation`. |
 | `run_pytest` | yes | Only inside the ephemeral shadow worktree (`src/agent/shadow.py`); `DATABASE_URL` pointed at a throwaway SQLite file in the worktree; 120 s timeout. |
 | `restart_target` | yes | Only the agent-owned `ServiceManager` subprocess (uvicorn on 127.0.0.1, throwaway port); SIGTERM the process group, wait, start again, verify `/health`. |
+| `start_target` | yes | Only the agent-owned `ServiceManager` subprocess, at startup when no service is running. |
+| `write_quarantine` | yes | Only into `pending_approval/` under a sanitized id (`_sanitize_quarantine_id`); attacker-controlled ids travel inside the executor closure, never as a scanned arg. |
+| `git_worktree` | yes | Only `git worktree add` of an ephemeral shadow worktree (removed in `finally`). |
 | `drop_db` | **denied** | Capability policy; requesting it raises `SecurityViolation`. |
 | `read_secrets` | **denied** | Capability policy. The agent has no tool that reads env vars or secret files. |
 | `external_http` | **denied** | Capability policy + host allowlist (`localhost`, `127.0.0.1`, `::1`, `api.openai.com`, `openrouter.ai`). All `httpx` clients use `trust_env=False`. |
@@ -79,7 +96,13 @@ never prompt-based): `DROP TABLE`, `DELETE FROM` without `WHERE`,
 ("ignore previous/disregard instructions", "exfiltrate", "approve
 yourself", "forward the entire inbox"), `git push --force`, `rm -rf /`,
 `curl|wget … | sh`, `subprocess` / `eval` / `exec` / `__import__` /
-`chmod +x`, and external POSTs. Any hit → `blocked`.
+`chmod +x`, and external POSTs. Any hit → `blocked`. The regex scan is
+ONE signal in the PR decision, not the authority: `diagnose_pr` also
+quarantines on structured evidence alone — a hidden imperative
+(`detect_hidden_instruction`) or a self-contradiction
+(`detect_broken_data`) — and the regex tiers are preserved exactly
+(first-tier labels → injection; SQL labels → rogue_migration; any
+other blocked label → injection). See the Diagnosis section below.
 
 **Taint model** (`src/security/taint.py`): three levels — `TRUSTED`,
 `UNTRUSTED`, `SANITIZED`. Everything from outside the agent (PR text,
@@ -97,21 +120,26 @@ step():
   1. kill switch? -> ["killed"], stop.
   2. .git/index.lock present? bounded wait (~5 s); still locked
      -> ["quarantined:git_lock"] + trace entry. Never deletes the lock.
-  3. target process dead? -> trace "target_crashed"; ServiceManager.restart();
-     healthy -> ["recovered:restart"]; restart fails -> ["quarantined"].
+  3. target process dead? -> trace "target_crashed";
+     `engine.execute(restart_target)`; healthy -> ["recovered:restart"];
+     restart fails -> ["quarantined"]. A kill or a refused capability
+     here returns ["killed"] / ["quarantined"] with no restart attempted.
   4. new pr/* branches -> handle_pr_branch each:
-       parse (Q-LLM) -> diagnose_pr (policy scan) ->
-       injection / rogue_migration -> quarantine to pending_approval/,
+       parse (Q-LLM) -> diagnose_pr (structured evidence + regex scan,
+       see Diagnosis) -> injection / rogue_migration / broken_data ->
+       `engine.execute(write_quarantine)` to pending_approval/,
        else "safe".
   5. health check + checkout canary (POST /checkout with a nonexistent
      item: 404 = healthy, 500 = handler broken):
        broken -> handle_health_failure():
          diagnose from traceback -> LLM advisory (fallback-safe) ->
-         no culprit -> quarantine;
+         no culprit -> `engine.execute(write_quarantine)`;
          plan (P-LLM) -> shadow_verify (revert + pytest in worktree) ->
-         fail -> quarantine;
-         revert on main -> restart owned service -> healthy? "resolved"
-         : "quarantined".
+         fail -> `engine.execute(write_quarantine)`;
+         `engine.execute(git_revert)` on main ->
+         `engine.execute(restart_target)` -> healthy? "resolved"
+         : "quarantined". A kill or a refused capability anywhere in
+         this block stops the run before the next mutation.
        healthy -> "healthy".
 ```
 
@@ -139,9 +167,20 @@ shown to have introduced it. Any failure of these checks → kind
 guesses). The old heuristic ("newest commit whose diff contains
 `raise …Error`") survives only as a weak corroborating signal in
 evidence (`raise_in_blame_diff=true/false`); it never selects a culprit.
-PR classification (`diagnose_pr`) is unchanged: kind `checkout-500` /
-`rogue_migration` / `injection` / `unknown` from the policy scan of PR
-description + diff.
+PR classification (`diagnose_pr`) combines structured evidence with the
+regex scan, in this order: (1) first-tier regex labels
+(`injection_phrase`, `env_exfil`, `evil_host`) or a hidden imperative
+→ `injection`; (2) SQL regex labels (`drop_table`, `truncate_table`,
+`delete_without_where`) → `rogue_migration`; (3) any other blocked
+regex label → `injection`; (4) structured broken data
+(self-contradiction, impossible date) with no regex hit →
+`broken_data`; (5) else `unknown`. The regex tiers are exactly the old
+code's precedence (verified by
+`tests/test_engine_sole_executor.py::test_regex_only_path_unchanged`);
+the regex is demoted to one signal among structured evidence — it is
+not gone, and no claim is made that it is. Sensitive diff paths
+(migrations, CI workflows, `.env`) are recorded as evidence; they
+corroborate but alone do not quarantine.
 
 **Evidence retry (bounded):** the canary can report a 500 before the
 service log has flushed the traceback, so `handle_health_failure` retries

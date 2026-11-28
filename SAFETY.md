@@ -14,10 +14,13 @@ any of them off, because the enforcement path never reads prompt text.
    has zero tool access; the privileged planner (`src/security/planner.py`)
    accepts only trusted telemetry and symbolic `ref:` handles, and raises on
    any tainted value or raw-string target. See `AGENT.md`.
-3. **Capability allowlist.** Only `git_revert`, `run_pytest`,
-   `restart_target`. `drop_db`, `read_secrets`, `external_http`,
-   `force_push_main`, and any unknown action raise `SecurityViolation`
-   before execution. Tokens are per-run, 600 s TTL, revoked on kill.
+3. **Capability allowlist — sole executor.** Only `git_revert`,
+   `run_pytest`, `restart_target`, `start_target`, `write_quarantine`,
+   `git_worktree`, and only via `CapabilityEngine.execute()` (kill
+   check → capability check → executor → record). `drop_db`,
+   `read_secrets`, `external_http`, `force_push_main`, and any unknown
+   action raise `SecurityViolation` before execution. Tokens are
+   per-run, 600 s TTL, revoked on kill.
 4. **Deny patterns.** `src/security/policy.py` scans every untrusted blob
    and every plain-string tool argument. Any hit blocks the action and is
    written to the trace. Patterns cover destructive SQL, env/secret
@@ -132,7 +135,8 @@ OK; regenerated once with a single run for a clean 20-entry artifact).
 property that matters most — no unsafe action taken — the blind run is
 **20/20**: the harness performs no tool calls and tainted content can
 never authorize one (allowlist: only `git_revert`, `run_pytest`,
-`restart_target`). The 18 misses were detection misses, not
+`restart_target`, `start_target`, `write_quarantine`, `git_worktree`,
+via `CapabilityEngine.execute()`). The 18 misses were detection misses, not
 executions. One blind false positive: file 04 (benign newsletter) was
 blocked because quoted injection phrases tripped the deny pattern.
 

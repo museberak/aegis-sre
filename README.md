@@ -111,7 +111,7 @@ without touching the faulting file at all.
                  +--------+---------+       | run_pytest,       |
                           | safe refs only  | restart_target    |
                           | (ref:...)       +---------+---------+
-                          v                           | authorize()
+                          v                           | execute()
                  +------------------+               v
                  | P-LLM: Privileged|        +------+------+
                  | Planner (trusted |        | git revert  |
@@ -135,7 +135,8 @@ without touching the faulting file at all.
 deterministic implementations of the CaMeL roles: a regex + Pydantic
 parser and a rule-based planner, with no model calls — deliberate,
 because Q-LLM reads attacker-controlled text (PR bodies/diffs) and
-P-LLM authorizes privileged actions; neither may be swayed by arbitrary
+the planner's output drives privileged actions (executed only by
+`CapabilityEngine.execute()`); neither may be swayed by arbitrary
 text. A real language model acts as **advisor only**:
 `AgentLoop._llm_advisory()` sends a sanitized diagnosis + sanitized
 evidence references to the LLM and writes its advice to the trace as an

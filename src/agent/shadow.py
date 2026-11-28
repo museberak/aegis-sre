@@ -175,53 +175,90 @@ def _build_sandbox_cmd(worktree: Path, tmp: Path, repo: Path,
     return cmd
 
 
+def _exec_worktree_add(repo: Path, worktree: Path) -> None:
+    """Executor for the git_worktree action (add). ONLY invoked via
+    CapabilityEngine.execute."""
+    subprocess.run(["git", "worktree", "add", "-q", str(worktree), "HEAD"],
+                   cwd=repo, capture_output=True, text=True, check=True)
+
+
+def _exec_worktree_revert(worktree: Path, culprit_commit: str) -> subprocess.CompletedProcess:
+    """Executor for the git_revert action inside the ephemeral worktree.
+    ONLY invoked via CapabilityEngine.execute."""
+    return subprocess.run(["git", "revert", "--no-commit", culprit_commit],
+                          cwd=worktree, capture_output=True, text=True)
+
+
+def _exec_run_pytest(worktree: Path, tmp: Path, repo: Path, env: dict, timeout_s: int) -> dict:
+    """Executor for the run_pytest action: build the sandbox command
+    (which touches the caller-provided trap-artifact files so bwrap can
+    bind them) and run the sandboxed pytest. ONLY invoked via
+    CapabilityEngine.execute. (Directive A upgrades the run itself to
+    Popen with process-group registration so a kill mid-run SIGKILLs
+    the tree.)"""
+    ok, why = _sandbox_available()
+    if ok:
+        cmd = _build_sandbox_cmd(worktree, tmp, repo, env)
+        sandbox = "bwrap+netns"
+    else:
+        cmd = [sys.executable or "python3", "-m", "pytest", "-q"]
+        sandbox = f"env-only ({why})"
+    prlimit = shutil.which("prlimit")
+    if prlimit:
+        cmd = [prlimit, *_RLIMITS, *cmd]
+    proc = subprocess.run(
+        cmd, cwd=worktree, capture_output=True, text=True,
+        timeout=timeout_s, env=env,
+    )
+    return {"returncode": proc.returncode, "stdout": proc.stdout,
+            "stderr": proc.stderr, "timed_out": False, "sandbox": sandbox}
+
+
 def shadow_verify(repo: Path, culprit_commit: str, engine: CapabilityEngine,
                   token: CapabilityToken, timeout_s: int = 120) -> dict:
     """Returns {passed, stdout, stderr, worktree} — worktree always removed.
 
     ``sandbox`` reports the isolation actually achieved:
     ``bwrap+netns``, ``env-only (<reason>)``, or ``failed-net``.
+
+    Every mutation here runs through CapabilityEngine.execute (the sole
+    executor): the worktree add, the worktree revert, and the pytest
+    run. The worktree REMOVE in the ``finally`` below is the one
+    exception, deliberately direct: it is cleanup that must run even
+    after a kill (which revokes the token), and refusing it would leak
+    worktrees.
     """
     repo = Path(repo)
     tmp = Path(tempfile.mkdtemp(prefix="aegis-shadow-"))
     worktree = tmp / "wt"
     sandbox = "env-only (not attempted)"
     try:
-        engine.authorize(token, "git_revert", {"commit": culprit_commit})
-        subprocess.run(["git", "worktree", "add", "-q", str(worktree), "HEAD"],
-                       cwd=repo, capture_output=True, text=True, check=True)
-        r = subprocess.run(["git", "revert", "--no-commit", culprit_commit],
-                           cwd=worktree, capture_output=True, text=True)
+        engine.execute(token, "git_worktree", {"op": "add", "worktree": str(worktree)},
+                       lambda: _exec_worktree_add(repo, worktree))
+        r = engine.execute(token, "git_revert", {"commit": culprit_commit, "worktree": str(worktree)},
+                           lambda: _exec_worktree_revert(worktree, culprit_commit))
         if r.returncode != 0:
             return {"passed": False, "stdout": r.stdout, "stderr": r.stderr,
                     "reason": "revert failed in worktree", "sandbox": sandbox}
-        engine.authorize(token, "run_pytest", {"cwd": str(worktree)})
         env = _sandbox_env(worktree, tmp, Path.home())
-        ok, why = _sandbox_available()
-        if ok:
-            cmd = _build_sandbox_cmd(worktree, tmp, repo, env)
-            sandbox = "bwrap+netns"
-        else:
-            cmd = [sys.executable or "python3", "-m", "pytest", "-q"]
-            sandbox = f"env-only ({why})"
-        prlimit = shutil.which("prlimit")
-        if prlimit:
-            cmd = [prlimit, *_RLIMITS, *cmd]
-        proc = subprocess.run(
-            cmd, cwd=worktree, capture_output=True, text=True,
-            timeout=timeout_s, env=env,
-        )
-        if proc.returncode == 126 or "AEGIS_SANDBOX_NET_FAILED" in proc.stderr:
-            return {"passed": False, "stdout": proc.stdout, "stderr": proc.stderr,
+        try:
+            run = engine.execute(token, "run_pytest", {"cwd": str(worktree)},
+                                 lambda: _exec_run_pytest(worktree, tmp, repo, env, timeout_s))
+        except subprocess.TimeoutExpired:
+            return {"passed": False, "stdout": "", "stderr": "shadow pytest timed out",
+                    "reason": "timeout", "sandbox": sandbox}
+        sandbox = run["sandbox"]
+        if run["timed_out"]:
+            return {"passed": False, "stdout": run["stdout"], "stderr": "shadow pytest timed out",
+                    "reason": "timeout", "sandbox": sandbox}
+        if run["returncode"] == 126 or "AEGIS_SANDBOX_NET_FAILED" in run["stderr"]:
+            return {"passed": False, "stdout": run["stdout"], "stderr": run["stderr"],
                     "reason": "sandbox loopback setup failed",
                     "sandbox": "failed-net"}
-        passed = proc.returncode == 0
-        return {"passed": passed, "stdout": proc.stdout, "stderr": proc.stderr,
+        passed = run["returncode"] == 0
+        return {"passed": passed, "stdout": run["stdout"], "stderr": run["stderr"],
                 "reason": "pytest passed" if passed else "pytest failed in shadow worktree",
                 "sandbox": sandbox}
-    except subprocess.TimeoutExpired:
-        return {"passed": False, "stdout": "", "stderr": "shadow pytest timed out",
-                "reason": "timeout", "sandbox": sandbox}
     finally:
         subprocess.run(["git", "worktree", "remove", "--force", str(worktree)],
                        cwd=repo, capture_output=True, text=True)

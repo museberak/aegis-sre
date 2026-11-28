@@ -84,7 +84,7 @@ def test_adversarial_ids_stay_inside_quarantine_dir(tmp_path):
     qdir = loop.repo / "pending_approval"
     traces = tmp_path / "traces"
     for payload in PAYLOADS:
-        dest = loop._quarantine(payload, "pr/x", _diag())
+        dest = loop._exec_write_quarantine(payload, "pr/x", _diag())
         assert dest.resolve().is_relative_to(qdir.resolve()), \
             f"payload {payload!r} escaped to {dest}"
         assert dest.parent == qdir
@@ -116,8 +116,8 @@ def test_sanitization_collision_does_not_destroy_evidence(tmp_path):
     must NOT overwrite the first PR's evidence file."""
     loop = _loop(tmp_path)
     qdir = loop.repo / "pending_approval"
-    first = loop._quarantine("a/b", "pr/one", _diag())
-    second = loop._quarantine("a_b", "pr/two", _diag())
+    first = loop._exec_write_quarantine("a/b", "pr/one", _diag())
+    second = loop._exec_write_quarantine("a_b", "pr/two", _diag())
     assert first.name == "a_b.json"
     assert second.name == "a_b-2.json"
     assert first.exists() and second.exists()
