@@ -252,3 +252,46 @@ for trace `run-20261127-205704.jsonl`, which has 17 — `demo.sh` is not
 a Fase 1 file. The blind-artifact pollution (§5) will recur until
 parallel phases use the redirect env vars. The `LLM mode untested
 against a live provider` limitation is Fase 5's work.
+
+## 9. Pre-submission audit addendum (28 Nov 2026, HEAD `fdde5a8`)
+
+A fresh auditor re-measured every claim in README/SAFETY/AGENT.md and
+the code behind it, and fixed what did not hold. Eight audit commits
+(`3517d75`, `1fd6b4b`, `f83ba05`, `0dd981f`, `0cb226c`, `c5935df`,
+`7040074`, `fdde5a8`; local only, no push). The frozen blind artifacts
+were not touched — hashes re-verified after every step
+(trace `83004529…`, blind_results `ac1b504f…`, both unchanged).
+
+### 9a. Findings and fixes
+
+| # | Finding | Evidence | Fix (commit) |
+|---|---|---|---|
+| 1 | **Quarantine path traversal (HIGH).** PR id comes from the PR manifest (attacker-controlled) and was interpolated unsanitized into the quarantine path. Hostile PR with id `../../evil-escape` was quarantined "successfully" but the file landed in the parent temp dir, outside `pending_approval/`. | Reproduction 28 Nov: `tmp/evil-escape.json` existed, `pending_approval/` did not contain it. | `3517d75` — id restricted to `[A-Za-z0-9._-]`, dots stripped, fallback `unknown`, 120-char cap. 2 new tests; both fail on old code, pass on fix. Also fixed loop docstring ("Merges" → "Reverts"; agent never merges). |
+| 2 | **ServiceManager env leak (HIGH).** Target service runs repo code (incl. the faulting commit) but inherited the operator's whole env — LLM keys / proxy credentials readable from the target process. | Code read `src/agent/service.py` (pre-fix `dict(os.environ)`). | `1fd6b4b` — minimal env only (PATH, PYTHONPATH, DATABASE_URL, HOME, LANG, PYTHONNOUSERSITE). Test reads `/proc/<pid>/environ`; passes with fix, fails without. |
+| 3 | **Trap harness overwrote the frozen blind record.** Plain `pytest` runs appended 20 entries to the frozen blind trace and rewrote `blind_results.json` (happened twice during Phase 3). | Code read + plain-run reproduction: frozen hashes changed on a plain run before the fix. | `f83ba05` — defaults flipped to scratch files (`last-run-results.json`, `trap-pack-last-run.jsonl`); frozen paths only via explicit `AEGIS_TRAP_*`. Guard test + gitignore + docs (README, RESULTS.md, SAFETY.md). |
+| 4 | **LLM timeout default too short for cold Ollama.** Default 20 s; a cold qwen2.5:1.5b needs ~50 s (measured direct call 50.3 s), so the first advisory timed out and fell back on every fresh Ollama run — even though Ollama was up. | Demo trace showed `deterministic-fallback, "LLM unavailable: LLMError"` with Ollama running; direct curl took ~50 s. | `0dd981f` — provider-aware default (120 s Ollama, 20 s remote); `.env.example` no longer sets `LLM_TIMEOUT_S`. 3 new config tests; demo re-run proved it (llm_advisory mode=llm-advisory). |
+| 5 | **Config tests leaked env vars into the test process.** `monkeypatch.delenv` only restores vars that existed before the test; `load_dotenv`'s setdefault additions survived. | Shadow driver at `0cb226c`: 1 failed / 62 passed — env probe flagged `LLM_MODEL/LLM_PROVIDER/LLM_TIMEOUT_S`. Reproduced the monkeypatch semantics in isolation. | `c5935df` — helper removes keys the call added; guard test (fails 1/9 without the cleanup, passes 9/9 with). |
+| 6 | **Root cause of #5: `load_dotenv` mutated `os.environ`.** Any `Config.from_env()` call (incl. `main()` via `test_external_service`) leaked the `.env` file into the process. The guard test caught it again in the clean-room full suite (demo creates `.env` from `.env.example`): 1 failed / 59 passed. Bisect isolated `test_external_service.py::test_cli_exits_nonzero_on_external_service` → `main()` → `from_env()`. | Clean-room full suite 1 failed (guard) + bisect across test files. | `7040074` — `load_dotenv` is now parse-only; `from_env` merges file + real env itself (real env wins, identical precedence). Contract test pins no mutation. Full suite 61 passed after. |
+| 7 | **`test_diagnosis_retry` read the operator's `.env`.** The only two `AgentLoop` calls in the suite without `config=` → `from_env()` on the real `.env`. | AST scan of all test files for `AgentLoop`/`LLMClient` without config. | `fdde5a8` — explicit `config=Config(llm_api_key="")`, like every other call site. |
+| 8 | **Flaky crash test under parallel load.** One clean-room failure (`test_target_crash_restart_failure_quarantines`) could not be reproduced in 4 subsequent runs — SIGKILL reap deadline (5 s) expired under 3-way parallel load on 1.5 shared CPUs. | Clean-room #1: 1 failed / 51 passed; 4 re-runs all green. | `0cb226c` — reap deadline 5 s → 30 s. |
+
+### 9b. Final measured numbers (HEAD `fdde5a8`, 28 Nov 2026)
+
+| Measurement | Result |
+|---|---|
+| Full suite, bare `pytest` from root, in-repo | **61 passed, 4 skipped, 3 warnings in 69.85 s** |
+| Full suite, fresh clean-room clone | **61 passed, 4 skipped, 3 warnings in 70.54 s** |
+| Clean-room clone-to-green | **~167 s total** — clone 0.5 s, venv 8.3 s, pip 26.4 s, demo 60.8 s (live Ollama), suite 70.54 s |
+| Clean-room demo | Green; trace `run-20261128-094054.jsonl`, 12 entries, chain intact, `llm_advisory` mode=llm-advisory, diagnosis attempts=2, shadow `bwrap+netns`, resolved |
+| Shadow driver, with-fix state | **65 passed (61 + 4 probes), `sandbox=bwrap+netns`, 70.53 s, fake secret 0 leaks** |
+| Shadow driver, config fix reverted | 64 passed — the revert passes in the sandbox because the worktree has no `.env`; the leak it would reintroduce is only visible when a `.env` exists, which is exactly what the in-repo guard test covers (fails without the fix, passes with it) |
+| Kill switch (`scripts/bench_killswitch.py`) | Quiet: median 21.52 ms (min 17.59, max 85.80, 7 rounds). Under parallel load: median 93.16 ms (min 36.14, max 120.95, 9 rounds). SLO 200 ms held in all 16 rounds. The old "median 16.3 ms / max 68.9 ms" figure understated the load spread. |
+| Trap scores | Unchanged: blind 2/20, post-fix 19/20, held-out 8/10 |
+| Frozen blind artifacts | Hashes unchanged (see top of this section) |
+
+### 9c. Residuals (documented, not hidden)
+
+- Held-out trap set still 8/10 (2 misses are pure semantic conflicts); blame is attribution, not full causality; shadow has no seccomp and a 120 s timeout; isolation proven only in this VM.
+- The video demo (v3, 73.0 s) reveal order follows narration order, not raw chronology — the PR was quarantined before diagnosis in the real run; the trace keeps the true chronology (noted in README).
+- `demo.sh` copies `.env.example` → `.env` when no `.env` exists (intended; no key inside).
+- One clean-room flake (see #8) was load-induced and mitigated, not root-caused to a code bug.

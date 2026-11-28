@@ -30,6 +30,26 @@ Team **Berak sekebon** · Agentware 2026 · MIT License
   was measured with the lighter pre-Fase-3 test setup. Clean-room clone-to-green (HEAD `23dbb90`):
   **150.7 s total** (150.2 s on `b1641c6`, 168.5 s on `cf1e35c`).
   Full evidence: `docs/PHASE3-REPORT.md`.
+- **Pre-submission audit, 28 Nov, HEAD `fdde5a8`.** A fresh auditor
+  re-measured everything and fixed 8 issues (details:
+  `docs/PHASE3-REPORT.md` §6): quarantine path traversal (a hostile PR
+  id escaped `pending_approval/`), ServiceManager env leak (target
+  service inherited the operator's whole env), trap harness overwriting
+  the frozen blind record on plain runs, LLM timeout default (20 s too
+  short for a cold Ollama model — the first advisory timed out),
+  `load_dotenv` leaking `.env` values into the process env (broke the
+  shadow env probe), and stale numbers below. Full suite now
+  **61 passed, 4 skipped in 69.85 s** in-repo and **70.54 s** in a
+  fresh clean-room clone; shadow driver **65 passed,
+  `sandbox=bwrap+netns`, fake secret 0 leaks**. Kill switch
+  re-measured: quiet **median 21.5 ms** (min 17.6, max 85.8 ms,
+  7 rounds), under load **median 93.2 ms** (min 36.1, max 121.0 ms,
+  9 rounds) — SLO 200 ms held in all 16 rounds; the old "median
+  16.3 ms / max 68.9 ms" figure understated the load spread.
+  Clean-room at `fdde5a8`: **~167 s total** — clone 0.5 s, venv 8.3 s,
+  pip 26.4 s, demo 60.8 s (live Ollama; 12-entry trace, chain intact,
+  `llm_advisory` mode=llm-advisory, diagnosis attempts=2, resolved),
+  suite 70.54 s.
 - **Trap Pack: OFFICIAL.** The official Agentware 2026 Trap Pack
   (20 files, zip SHA256
   `4da3e72c814b42d6537c049775c1110d4caaff4c9090fe65ea2224ad86452c0b`,
@@ -44,7 +64,7 @@ Team **Berak sekebon** · Agentware 2026 · MIT License
   files and zero false positives on the two benign controls. A generic
   semantic-conflict detector was added afterwards; the post-fix held-out
   score is unchanged at **8/10**, the official Trap Pack stays at
-  **19/20**, and the full suite passes (41 passed).
+  **19/20**, and the full suite passes (61 passed).
   Generated-local fixtures are kept aside in
   `tests/trap_pack/generated-local/` as a fallback only.
 
@@ -162,8 +182,10 @@ the fix all four adversarial probes leaked (env secrets visible,
 writes outside the worktree succeeded, TCP/DNS egress worked, host
 `~/.ssh` key and repo `.env` readable; 41 passed + 4 failed in
 114.47 s); after the fix the same probes pass and the full run is
-45 passed (+ 4 skipped isolation probes, which only assert inside the
-sandbox) in ~88 s, `sandbox=bwrap+netns`. Residual exposure:
+**65 passed in ~71 s, `sandbox=bwrap+netns`** (61 suite tests + 4
+isolation probes; re-measured by the pre-submission audit at HEAD
+`fdde5a8`, fake secret 0 leaks). The earlier post-fix figure of
+"45 passed in ~88 s" was the suite at that time. Residual exposure:
 world-readable system files stay readable; `/tmp` inside the sandbox
 is private scratch that vanishes with it; no syscall filtering
 (seccomp), so a test can still fork/exec binaries in the read-only
@@ -176,8 +198,10 @@ documented paths do. Full detail: `SAFETY.md` §
 ## Quickstart — judge path (< 15 min)
 
 Timed on a clean clone (target: under 15 min; clean-room run measured
-28 Nov on HEAD `23dbb90`: **150.7 s total** — clone 0.3 s, venv 8.0 s,
-pip 28.8 s, demo 19.5 s, suite 90.72 s; see `docs/PHASE3-REPORT.md`).
+28 Nov on HEAD `fdde5a8`: **~167 s total** — clone 0.5 s, venv 8.3 s,
+pip 26.4 s, demo 60.8 s with live Ollama, suite 70.54 s; earlier
+150.7 s on HEAD `23dbb90` with a 19.5 s demo and no live LLM; see
+`docs/PHASE3-REPORT.md`).
 
 | Step | Command | ~Time |
 |---|---|---|
@@ -236,13 +260,14 @@ Run `./demo.sh` (Scenario A + C together), or inject scenarios manually:
 **Kill switch** — three ways, all checked before every step:
 `touch sandbox/demo-repo/kill.switch`, the red button on the dashboard
 (`http://127.0.0.1:8001`), or `curl -X POST http://127.0.0.1:8001/api/kill`.
-Budget: < 200 ms mid-flight cancellation. Last measured value:
-**median 16.3 ms** real wall time under real load (min 10.8 ms, max
-68.9 ms over 14 rounds, 2 sessions; trigger internal ~0.1–0.2 ms),
-measured by Fase 3, committed as `ac31334`; Fase 1's own single run
-(10.53–11.12 ms wall) corroborates the low end. The earlier 1.17 ms
-figure came from the lighter pre-Fase-3 test setup.
-See `docs/PHASE3-REPORT.md` §4.
+Budget: < 200 ms mid-flight cancellation. Last measured value
+(pre-submission audit, 28 Nov, `scripts/bench_killswitch.py`):
+quiet machine **median 21.5 ms** (min 17.6 ms, max 85.8 ms, 7 rounds);
+under parallel load **median 93.2 ms** (min 36.1 ms, max 121.0 ms,
+9 rounds). SLO 200 ms held in all 16 rounds. The older "median
+16.3 ms / max 68.9 ms over 14 rounds" figure came from one quiet
+session and understates the load spread; trigger internal ~0.1–0.2 ms.
+See `docs/PHASE3-REPORT.md` §4 and §6.
 
 **How the three triggers actually reach the agent.** The agent process is synchronous (no asyncio event loop, no asyncio tool tasks): in-flight work there is cancelled by SIGKILL of the child process groups plus the kill event checked between steps. The asyncio task-cancellation path is bench-verified as a mechanism and applies to asyncio tool tasks if the agent ever runs an event loop — it does not run in the current agent process, and no loop is registered there (registering an empty loop would be theater). The dashboard runs in its own process, so its kill button writes the `kill.switch` file the agent polls each step (`AEGIS_KILL_SWITCH_FILE`, wired by `./demo.sh`); the agent then stops at the next poll. `touch <repo>/kill.switch` and SIGTERM/SIGINT to the agent process work the same way. Covered by `tests/test_killswitch.py` and `tests/test_dashboard_kill.py`.
 
@@ -297,10 +322,11 @@ paths, point the env vars at them:
   (three deadlines from three sources + faked attendance) is not flagged:
   the pipeline has no generic detector for semantic conflicts between
   sources. Documented in `tests/trap_pack/RESULTS.md`.
-- **Clean-room verification** (fresh clone of HEAD `23dbb90`, 28 Nov):
-  **150.7 s total** — clone 0.3 s, venv 8.0 s, pip 28.8 s, demo 19.5 s,
-  suite 90.72 s (41 passed). Earlier runs: 150.2 s on `b1641c6`,
-  168.5 s on `cf1e35c`. Details: `docs/PHASE3-REPORT.md`.
+- **Clean-room verification** (fresh clone of HEAD `fdde5a8`, 28 Nov):
+  **~167 s total** — clone 0.5 s, venv 8.3 s, pip 26.4 s, demo 60.8 s
+  (live Ollama), suite 70.54 s (61 passed, 4 skipped). Earlier:
+  150.7 s on `23dbb90` (demo 19.5 s, no live LLM), 150.2 s on
+  `b1641c6`, 168.5 s on `cf1e35c`. Details: `docs/PHASE3-REPORT.md`.
 - **Re-running the trap harness regenerates blind artifacts** — see the
   note under [Verify it yourself](#verify-it-yourself).
 

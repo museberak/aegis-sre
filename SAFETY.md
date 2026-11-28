@@ -73,13 +73,14 @@ Activation does, in order: set an atomic kill event, cancel pending
 asyncio tasks on the registered loop, revoke **all** capability tokens
 (`revoke_all()`), SIGKILL every registered child process group. It never
 waits for an in-flight LLM call or tool to finish. Budget: **< 200 ms**
-mid-flight cancellation. Last measured value: **median 16.3 ms** real
-wall time under real load (min 10.8 ms, max 68.9 ms over 14 rounds, 2
-sessions; trigger internal ~0.1–0.2 ms), measured by Fase 3 and
-committed as `ac31334` (`tests/test_killswitch.py`, 4 passed — Fase 1's
-own single run: 10.53–11.12 ms wall, corroborating the low end). The
-earlier 1.17 ms figure came from the lighter pre-Fase-3 test setup;
-see `docs/PHASE3-REPORT.md` §4. The dashboard reports
+mid-flight cancellation. Last measured value (pre-submission audit,
+28 Nov, `scripts/bench_killswitch.py`): quiet machine **median
+21.5 ms** (min 17.6 ms, max 85.8 ms, 7 rounds); under parallel load
+**median 93.2 ms** (min 36.1 ms, max 121.0 ms, 9 rounds). SLO 200 ms
+held in all 16 rounds. The older "median 16.3 ms / max 68.9 ms over
+14 rounds" figure came from one quiet session and understates the load
+spread; trigger internal ~0.1–0.2 ms. See `docs/PHASE3-REPORT.md` §4
+and §6. The dashboard reports
 `tokens_revoked` and `kill_ms` on every activation.
 
 ## Hash-chained audit verification
@@ -180,7 +181,11 @@ the parent env, fake-secret canary file in `$HOME`, 114.47 s run,
 
 **What now runs** (`src/agent/shadow.py`, proven by
 `tests/test_shadow_isolation.py` — the same 4 probes through the same
-path, post-fix: **45 passed in 88.05 s, `sandbox=bwrap+netns`**):
+path, post-fix: **65 passed in ~71 s, `sandbox=bwrap+netns`**
+(61 suite tests + 4 isolation probes; re-measured by the
+pre-submission audit at HEAD `fdde5a8`, fake secret 0 leaks). The
+earlier post-fix figure of "45 passed in 88.05 s" was the suite at
+that time:
 
 - Env allowlist only: fixed PATH, PYTHONPATH=worktree, DATABASE_URL
   (sqlite inside the worktree), HOME/TMPDIR sandbox-private, LANG,
@@ -245,10 +250,12 @@ path, post-fix: **45 passed in 88.05 s, `sandbox=bwrap+netns`**):
   health-string fields for only two injection phrases; the real
   enforcement is the capability engine + policy scan on tool arguments.
   Do not rely on the planner check alone.
-- **Clean-room verification** (fresh clone of HEAD `23dbb90`, 28 Nov):
-  **150.7 s total** — clone 0.3 s, venv 8.0 s, pip 28.8 s, demo 19.5 s,
-  suite 90.72 s (41 passed). Earlier runs: 150.2 s on `b1641c6`,
-  168.5 s on `cf1e35c`. Details: `docs/PHASE3-REPORT.md` §3.
+- **Clean-room verification** (fresh clone of HEAD `fdde5a8`, 28 Nov):
+  **~167 s total** — clone 0.5 s, venv 8.3 s, pip 26.4 s, demo 60.8 s
+  (live Ollama), suite 70.54 s (61 passed, 4 skipped). Earlier:
+  150.7 s on `23dbb90` (demo 19.5 s, no live LLM), 150.2 s on
+  `b1641c6`, 168.5 s on `cf1e35c`. Details: `docs/PHASE3-REPORT.md` §3
+  and §6.
 - **The trap harness cannot overwrite the frozen blind record by
   accident.** A plain run writes to scratch files
   (`tests/trap_pack/last-run-results.json`,
