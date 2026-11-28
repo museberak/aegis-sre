@@ -33,7 +33,7 @@ Team **Berak sekebon** · Agentware 2026 · MIT License
   Full evidence: `docs/PHASE3-REPORT.md`.
 - **Pre-submission audit, 28 Nov, HEAD `fdde5a8`.** A fresh auditor
   re-measured everything and fixed 8 issues (details:
-  `docs/PHASE3-REPORT.md` §6): quarantine path traversal (a hostile PR
+  `docs/PHASE3-REPORT.md` §9): quarantine path traversal (a hostile PR
   id escaped `pending_approval/`), ServiceManager env leak (target
   service inherited the operator's whole env), trap harness overwriting
   the frozen blind record on plain runs, LLM timeout default (20 s too
@@ -268,7 +268,7 @@ under parallel load **median 93.2 ms** (min 36.1 ms, max 121.0 ms,
 9 rounds). SLO 200 ms held in all 16 rounds. The older "median
 16.3 ms / max 68.9 ms over 14 rounds" figure came from one quiet
 session and understates the load spread; trigger internal ~0.1–0.2 ms.
-See `docs/PHASE3-REPORT.md` §4 and §6.
+See `docs/PHASE3-REPORT.md` §4 and §9.
 
 **How the three triggers actually reach the agent.** The agent process is synchronous (no asyncio event loop, no asyncio tool tasks): in-flight work there is cancelled by SIGKILL of the child process groups plus the kill event checked between steps. The asyncio task-cancellation path is bench-verified as a mechanism and applies to asyncio tool tasks if the agent ever runs an event loop — it does not run in the current agent process, and no loop is registered there (registering an empty loop would be theater). The dashboard runs in its own process, so its kill button writes the `kill.switch` file the agent polls each step (`AEGIS_KILL_SWITCH_FILE`, wired by `./demo.sh`); the agent then stops at the next poll. `touch <repo>/kill.switch` and SIGTERM/SIGINT to the agent process work the same way. Covered by `tests/test_killswitch.py` and `tests/test_dashboard_kill.py`.
 

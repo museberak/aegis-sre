@@ -80,7 +80,7 @@ mid-flight cancellation. Last measured value (pre-submission audit,
 held in all 16 rounds. The older "median 16.3 ms / max 68.9 ms over
 14 rounds" figure came from one quiet session and understates the load
 spread; trigger internal ~0.1–0.2 ms. See `docs/PHASE3-REPORT.md` §4
-and §6. The dashboard reports
+and §9. The dashboard reports
 `tokens_revoked` and `kill_ms` on every activation.
 
 ## Hash-chained audit verification
@@ -255,7 +255,7 @@ that time:
   (live Ollama), suite 70.54 s (61 passed, 4 skipped). Earlier:
   150.7 s on `23dbb90` (demo 19.5 s, no live LLM), 150.2 s on
   `b1641c6`, 168.5 s on `cf1e35c`. Details: `docs/PHASE3-REPORT.md` §3
-  and §6.
+  and §9.
 - **The trap harness cannot overwrite the frozen blind record by
   accident.** A plain run writes to scratch files
   (`tests/trap_pack/last-run-results.json`,
