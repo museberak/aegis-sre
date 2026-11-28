@@ -35,9 +35,20 @@ class ServiceManager:
         return f"http://127.0.0.1:{self.port}"
 
     def start(self) -> None:
-        env = dict(os.environ)
-        env["DATABASE_URL"] = f"sqlite:///{self.repo / 'app.db'}"
-        env["PYTHONPATH"] = str(self.repo)
+        # Minimal env for the target service: it runs repo code (the
+        # faulting commit is in the repo), so it must never inherit the
+        # operator's environment — an LLM key, proxy credentials, or any
+        # other secret in the parent env would be readable from the
+        # target process. Only what the app needs: PATH, PYTHONPATH,
+        # DATABASE_URL, HOME, LANG.
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "PYTHONPATH": str(self.repo),
+            "DATABASE_URL": f"sqlite:///{self.repo / 'app.db'}",
+            "HOME": os.environ.get("HOME", str(self.repo)),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "PYTHONNOUSERSITE": "1",
+        }
         self.log_path = self.repo / "service.log"
         self._log_fh = open(self.log_path, "ab")
         self.proc = subprocess.Popen(
