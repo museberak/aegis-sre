@@ -131,7 +131,7 @@ pip 28.8 s, demo 19.5 s, suite 90.72 s; see `docs/PHASE3-REPORT.md`).
 | 2 | `cp .env.example .env` (no LLM key needed) | 10 s |
 | 3 | `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt` | ~50–120 s |
 | 4 | `./demo.sh` — waits for resolve + quarantine, prints URLs | ~20–30 s |
-| 5 | `.venv/bin/python -m pytest tests/ -q` | ~80–140 s |
+| 5 | `.venv/bin/python -m pytest -q` | ~80–140 s |
 | 6 | `.venv/bin/python -m src.audit.verify traces/<latest-run>.jsonl` | 5 s |
 | 7 | `./demo.sh stop` | 5 s |
 
@@ -184,11 +184,16 @@ See `docs/PHASE3-REPORT.md` §4.
 ## Verify it yourself
 
 ```bash
-.venv/bin/python -m pytest tests/ -q
+.venv/bin/python -m pytest -q
+.venv/bin/python -m pytest tests/ -q   # identical: pytest.ini pins testpaths = tests
 .venv/bin/python -m pytest tests/test_trap_pack.py -q   # OFFICIAL pack, blind mode
 .venv/bin/python -m pytest tests/test_reliability.py -q # chaos tests (9 passed, part of the suite)
 .venv/bin/python -m src.audit.verify traces/sample-run-a.jsonl
 ```
+
+Bare `pytest` collects only `tests/` (`pytest.ini`: `testpaths = tests`) —
+`sandbox/` (generated state) is never collected, so bare `pytest` and
+`pytest tests/` always run the same suite.
 
 Note: re-running `tests/test_trap_pack.py` in blind mode re-records
 outcomes with the current engine and appends 20 entries to
