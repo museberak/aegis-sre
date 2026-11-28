@@ -227,6 +227,16 @@ path, post-fix: **45 passed in 88.05 s, `sandbox=bwrap+netns`**):
   shadow runs took 107–115 s and one attempt timed out at 120 s. A
   slower machine can time out shadow verification even when the suite
   would pass.
+- Venv inside the target repo: if the Python venv lives inside the
+  repo `shadow_verify` targets, the venv re-exposure fails (bwrap
+  cannot mkdir the mountpoint under the read-only repo mask) and the
+  run fails closed — pytest never runs, the incident is quarantined,
+  nothing unsafe happens. The documented paths (demo, suite) keep the
+  venv in the agent repo and the target repo separate, so they are
+  unaffected. Verified 28 Nov 2026: a driver run with the venv inside
+  the target repo failed `bwrap: Can't mkdir .../.venv: Read-only
+  file system`; the same driver with the venv outside passed
+  (`sandbox=bwrap+netns`, 49 passed).
 
 ## Known safety gaps (not hidden)
 

@@ -167,7 +167,10 @@ sandbox) in ~88 s, `sandbox=bwrap+netns`. Residual exposure:
 world-readable system files stay readable; `/tmp` inside the sandbox
 is private scratch that vanishes with it; no syscall filtering
 (seccomp), so a test can still fork/exec binaries in the read-only
-image and burn CPU up to the rlimits. Full detail: `SAFETY.md` §
+image and burn CPU up to the rlimits. Known edge: if the venv lives
+inside the target repo, the venv re-exposure fails and the run fails
+closed (quarantine) — keep the venv in the agent repo, as the
+documented paths do. Full detail: `SAFETY.md` §
 "Shadow sandbox — isolation".
 
 ## Quickstart — judge path (< 15 min)
