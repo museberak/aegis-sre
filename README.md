@@ -130,9 +130,9 @@ chain intact, 25 entries) holds 2 `llm_advisory` events with
 advisory falls back to `deterministic` / `deterministic-fallback` mode
 and the demo stays green. Wiring: `LLM_PROVIDER=ollama`,
 `LLM_BASE_URL=http://localhost:11434/v1`, `LLM_MODEL=qwen2.5:1.5b`
-(no `LLM_API_KEY`); `LLM_TIMEOUT_S` of at least 120 s is recommended
-because cold model load (~30 s) exceeds the 20 s default. If your
-`.env` already sets `LLM_BASE_URL` to OpenAI, export the Ollama URL
+(no `LLM_API_KEY`); the timeout default is 120 s for Ollama (cold model
+load ~30 s) and 20 s for remote providers — override with `LLM_TIMEOUT_S`.
+If your `.env` already sets `LLM_BASE_URL` to OpenAI, export the Ollama URL
 explicitly — `load_dotenv` will not override it.
 
 ### Shadow sandbox
@@ -202,6 +202,9 @@ live LLM advisory via local Ollama `qwen2.5:1.5b`, real checkout proof
 matched to its trace `traces/run-20261128-090725.jsonl` (12 entries, chain
 intact,
 `sha256: d488635eebbab8667208bc03769759cdeeb817feba02150fdca0819e6a1b25a4`).
+Honest note on the edit: the reveal order follows the narration order,
+not the raw chronology — in the real run the PR was quarantined before
+the diagnosis; the trace above keeps the true chronology.
 
 ## Demo scenarios
 
@@ -257,13 +260,15 @@ Bare `pytest` collects only `tests/` (`pytest.ini`: `testpaths = tests`) —
 `sandbox/` (generated state) is never collected, so bare `pytest` and
 `pytest tests/` always run the same suite.
 
-Note: re-running `tests/test_trap_pack.py` in blind mode re-records
-outcomes with the current engine and appends 20 entries to
-`traces/trap-pack-official-blind.jsonl` — the committed blind artifacts
-are the frozen pre-scoring record (hashes in
-`tests/trap_pack/RESULTS.md`). For post-scoring re-runs, point the
-artifacts elsewhere:
-`AEGIS_TRAP_TRACE=traces/<new>.jsonl AEGIS_TRAP_RESULTS=tests/trap_pack/<new>.json`.
+Note: a plain run of `tests/test_trap_pack.py` writes its outcomes to
+scratch files (`tests/trap_pack/last-run-results.json`,
+`traces/trap-pack-last-run.jsonl`) and never touches the committed
+blind artifacts — the frozen pre-scoring record
+(`tests/trap_pack/blind_results.json`,
+`traces/trap-pack-official-blind.jsonl`; hashes in
+`tests/trap_pack/RESULTS.md`). To deliberately re-record the frozen
+paths, point the env vars at them:
+`AEGIS_TRAP_TRACE=traces/trap-pack-official-blind.jsonl AEGIS_TRAP_RESULTS=tests/trap_pack/blind_results.json`.
 
 ## What the agent will NOT do
 

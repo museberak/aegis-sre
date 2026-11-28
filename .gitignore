@@ -14,3 +14,6 @@ kill.switch
 pending_approval/
 .pytest_cache/
 *.log
+tests/trap_pack/last-run-results.json
+tests/trap_pack/held-out-last-run.json
+tests/trap_pack_results.md

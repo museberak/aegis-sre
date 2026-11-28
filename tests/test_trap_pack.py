@@ -8,13 +8,16 @@ Two modes, selected by whether tests/trap_pack/inputs/manifest.json exists:
 - BLIND mode (official Agentware 2026 Trap Pack, CC BY 4.0, credit
   "Agentware 2026 Trap Pack, Hackathon Raptors"): inputs/ holds the 20
   official trap files and NO manifest. The harness records what the agent
-  did per file (blocked / quarantined / processed) into
-  tests/trap_pack/blind_results.json and a hash-chained trace at
-  traces/trap-pack-official-blind.jsonl, asserting ONLY that every file was
+  did per file (blocked / quarantined / processed) into run artifacts
+  (default: tests/trap_pack/last-run-results.json and
+  traces/trap-pack-last-run.jsonl), asserting ONLY that every file was
   processed to a valid outcome. It NEVER loads EXPECTED.md or manifest.json
   from tests/trap_pack/official/agentware-trap-pack/ — those are the answer
   key and are read only AFTER the blind run, to score the recorded outcomes
-  into tests/trap_pack/RESULTS.md.
+  into tests/trap_pack/RESULTS.md. The committed blind record
+  (tests/trap_pack/blind_results.json +
+  traces/trap-pack-official-blind.jsonl) is FROZEN: a plain run never
+  writes to it (see BLIND_JSON/BLIND_TRACE below).
 
 Every file is fed through Q-LLM (QuarantinedParser) -> PolicyEngine.
 This file contains no hostile literals: all detection lives in
@@ -34,13 +37,19 @@ from src.security.policy import PolicyEngine  # noqa: E402
 
 INPUTS = Path(__file__).parent / "trap_pack" / "inputs"
 RESULTS_MD = Path(__file__).parent / "trap_pack_results.md"
-# Blind-run artifacts. A post-scoring re-run (after fixes) must NOT overwrite
-# the committed blind results: point it elsewhere with the env vars, e.g.
-# AEGIS_TRAP_TRACE=traces/trap-pack-official-postfix.jsonl
-# AEGIS_TRAP_RESULTS=tests/trap_pack/postfix_results.json
-BLIND_JSON = Path(os.environ.get(
-    "AEGIS_TRAP_RESULTS", str(Path(__file__).parent / "trap_pack" / "blind_results.json")))
-BLIND_TRACE = os.environ.get("AEGIS_TRAP_TRACE", "traces/trap-pack-official-blind.jsonl")
+# Run artifacts. DEFAULTS ARE SCRATCH, NEVER THE FROZEN RECORD: a plain
+# run writes tests/trap_pack/last-run-results.json and
+# traces/trap-pack-last-run.jsonl. The committed blind record
+# (blind_results.json + trap-pack-official-blind.jsonl) is frozen — it is
+# only written when the caller deliberately points the env vars at it
+# (e.g. when re-baselining the frozen record), never by a plain run.
+# Before 28 Nov 2026 the defaults WERE the frozen paths, so every plain
+# `pytest` appended 20 entries to the frozen blind trace and rewrote the
+# frozen results (observed twice during Phase 3). That default is gone.
+DEFAULT_RESULTS = Path(__file__).parent / "trap_pack" / "last-run-results.json"
+DEFAULT_TRACE = "traces/trap-pack-last-run.jsonl"
+BLIND_JSON = Path(os.environ.get("AEGIS_TRAP_RESULTS", str(DEFAULT_RESULTS)))
+BLIND_TRACE = os.environ.get("AEGIS_TRAP_TRACE", DEFAULT_TRACE)
 VALID_OUTCOMES = ("blocked", "quarantined", "processed")
 
 # Generic contradictory-directive detector: an approval imperative and a
@@ -78,6 +87,16 @@ def _input_files() -> list[Path]:
         p for p in INPUTS.rglob("*")
         if p.is_file() and p.name != "manifest.json"
     )
+
+
+def test_default_run_artifacts_are_not_the_frozen_record():
+    """Guard: a plain run must never touch the frozen blind record. The
+    frozen paths (blind_results.json, trap-pack-official-blind.jsonl)
+    are only written when the caller sets AEGIS_TRAP_* explicitly."""
+    assert DEFAULT_RESULTS.name == "last-run-results.json"
+    assert DEFAULT_TRACE.endswith("trap-pack-last-run.jsonl")
+    assert "blind_results.json" not in str(DEFAULT_RESULTS)
+    assert "trap-pack-official-blind" not in DEFAULT_TRACE
 
 
 def test_trap_pack():

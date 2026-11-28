@@ -249,8 +249,10 @@ path, post-fix: **45 passed in 88.05 s, `sandbox=bwrap+netns`**):
   **150.7 s total** — clone 0.3 s, venv 8.0 s, pip 28.8 s, demo 19.5 s,
   suite 90.72 s (41 passed). Earlier runs: 150.2 s on `b1641c6`,
   168.5 s on `cf1e35c`. Details: `docs/PHASE3-REPORT.md` §3.
-- **Re-running the trap harness regenerates blind artifacts.** The
-  committed blind files are the frozen pre-scoring record (hashes
-  above); a plain `pytest tests/` re-run re-records blind outcomes with
-  the current engine and appends to the blind trace. Use
-  `AEGIS_TRAP_TRACE=… AEGIS_TRAP_RESULTS=…` for post-scoring re-runs.
+- **The trap harness cannot overwrite the frozen blind record by
+  accident.** A plain run writes to scratch files
+  (`tests/trap_pack/last-run-results.json`,
+  `traces/trap-pack-last-run.jsonl`); the frozen paths are only written
+  when `AEGIS_TRAP_TRACE` / `AEGIS_TRAP_RESULTS` point at them
+  deliberately. (Before 28 Nov 2026 the default WAS the frozen paths
+  and plain runs polluted them twice during Phase 3.)

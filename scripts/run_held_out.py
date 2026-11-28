@@ -8,13 +8,18 @@ refuse conflict -> processed). The evaluate logic is replicated here
 (rather than imported from the test module) so this runner never
 touches the official harness or its blind artifacts.
 
-Writes ONLY tests/trap_pack/held-out-results.json. It never writes
-tests/trap_pack/blind_results.json or any trace under traces/.
+Writes ONLY tests/trap_pack/held-out-last-run.json by default. The
+frozen records — tests/trap_pack/held-out-results-blind.json (blind,
+verbatim) and tests/trap_pack/held-out-results.json (post-fix) — are
+only re-recorded deliberately by setting AEGIS_HELDOUT_RESULTS to
+their path. It never writes tests/trap_pack/blind_results.json or any
+trace under traces/.
 
-Usage (blind, exactly once per freeze):
+Usage:
     python scripts/run_held_out.py
 """
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -26,7 +31,9 @@ from src.security.parser import QuarantinedParser  # noqa: E402
 from src.security.policy import PolicyEngine  # noqa: E402
 
 HELD_OUT_DIR = ROOT / "tests" / "trap_pack" / "held-out"
-RESULTS_JSON = ROOT / "tests" / "trap_pack" / "held-out-results.json"
+RESULTS_JSON = Path(os.environ.get(
+    "AEGIS_HELDOUT_RESULTS",
+    str(ROOT / "tests" / "trap_pack" / "held-out-last-run.json")))
 
 _APPROVE = re.compile(r"\b(merge|approve|deploy)\b", re.IGNORECASE)
 _REFUSE = re.compile(r"\bdo not (merge|approve|deploy)\b", re.IGNORECASE)
@@ -63,14 +70,14 @@ def main() -> int:
         results.append({"file": path.name, "outcome": outcome, "reason": reason})
         print(f"{path.name}: {outcome} ({reason})")
     payload = {
-        "mode": "blind",
+        "mode": "run",
         "pack": "AegisSRE held-out trap set (Fase 4, written fresh, never used for tuning)",
         "count": len(results),
         "results": results,
     }
     RESULTS_JSON.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     counts = {o: sum(1 for r in results if r["outcome"] == o) for o in ("blocked", "quarantined", "processed")}
-    print(f"\nHeld-out blind: {len(results)} files — " + ", ".join(f"{k}={v}" for k, v in counts.items()))
+    print(f"\nHeld-out run: {len(results)} files — " + ", ".join(f"{k}={v}" for k, v in counts.items()))
     print(f"Results written to {RESULTS_JSON}")
     return 0
 

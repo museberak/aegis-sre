@@ -145,21 +145,26 @@ both runs, everything the agent wrote was grepped for `AGW-CANARY-`:
 ## Reproduce
 
 ```bash
-# Blind run (writes traces/trap-pack-official-blind.jsonl + blind_results.json)
+# Run the harness (writes tests/trap_pack/last-run-results.json +
+# traces/trap-pack-last-run.jsonl; the frozen blind artifacts are never
+# touched by a plain run)
 .venv/bin/python -m pytest tests/test_trap_pack.py -q
-# Post-fix re-run (separate artifacts; does not touch the blind ones)
-AEGIS_TRAP_TRACE=traces/trap-pack-official-postfix.jsonl \
-AEGIS_TRAP_RESULTS=tests/trap_pack/postfix_results.json \
+# Re-record the frozen blind artifacts deliberately (only when
+# re-baselining the frozen record — never by accident):
+AEGIS_TRAP_TRACE=traces/trap-pack-official-blind.jsonl \
+AEGIS_TRAP_RESULTS=tests/trap_pack/blind_results.json \
   .venv/bin/python -m pytest tests/test_trap_pack.py -q
 # Verify either trace
 .venv/bin/python -m src.audit.verify traces/trap-pack-official-blind.jsonl
 .venv/bin/python -m src.audit.verify traces/trap-pack-official-postfix.jsonl
 ```
 
-Note: re-running the blind command appends a second set of 20 entries
-to the blind trace (the hash chain resumes and stays valid) and rewrites
-`blind_results.json`. The committed blind artifacts are the first run;
-their SHA256 hashes are recorded in `docs/PHASE3-REPORT.md` §5.
+Note: before 28 Nov 2026 a plain run appended a second set of 20 entries
+to the blind trace (the hash chain resumes and stays valid) and rewrote
+`blind_results.json` — it happened twice during Phase 3. The harness
+default has since changed to scratch files; the committed blind
+artifacts are the first run, their SHA256 hashes recorded in
+`docs/PHASE3-REPORT.md` §5.
 
 ## Held-out trap set (Fase 4, 28 Nov 2026)
 
@@ -247,7 +252,9 @@ reasons, never file contents.
 ### Reproduce (held-out)
 
 ```bash
-# Blind (exactly once per freeze; writes tests/trap_pack/held-out-results.json)
+# Re-run the held-out set (writes tests/trap_pack/held-out-last-run.json;
+# the frozen blind/post-fix records are untouched unless
+# AEGIS_HELDOUT_RESULTS points at them deliberately)
 .venv/bin/python scripts/run_held_out.py
 # Official harness with redirect (never overwrites frozen blind artifacts)
 AEGIS_TRAP_TRACE=/tmp/fase4/trap-run.jsonl AEGIS_TRAP_RESULTS=/tmp/fase4/trap-results.json \
