@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from pathlib import Path
 
@@ -23,6 +24,19 @@ _events: list[dict] = []
 _subscribers: list[asyncio.Queue] = []
 _engine: CapabilityEngine | None = None
 _llm_cost_usd: float = 0.0
+
+# Cross-process kill: the dashboard runs in its own process, so an
+# in-process trigger_kill() alone CANNOT stop the agent (separate memory,
+# no shared engine, no shared loop). The dashboard therefore also writes
+# the kill.switch file the agent polls at every step. Without this file the
+# dashboard button would only stop the dashboard itself. Configure with
+# AEGIS_KILL_SWITCH_FILE (absolute path) or run_dashboard(..., kill_switch_file=...).
+_kill_switch_file: str | None = os.environ.get("AEGIS_KILL_SWITCH_FILE") or None
+
+
+def set_kill_switch_file(path: str | None) -> None:
+    global _kill_switch_file
+    _kill_switch_file = path
 
 
 def publish(event: str, data: dict | None = None) -> None:
@@ -95,6 +109,17 @@ async def events(request: Request):
 @app.post("/api/kill")
 def kill():
     result = killswitch.trigger_kill(source="dashboard")
+    # Cross-process stop: write the kill.switch file the agent polls each
+    # step. trigger_kill() above only affects this (dashboard) process.
+    wrote = False
+    if _kill_switch_file:
+        try:
+            Path(_kill_switch_file).touch(exist_ok=True)
+            wrote = True
+        except OSError:
+            wrote = False
+    result["kill_file"] = _kill_switch_file
+    result["kill_file_written"] = wrote
     publish("killed", result)
     return result
 
@@ -107,6 +132,8 @@ def status():
             "events": len(_events)}
 
 
-def run_dashboard(host: str = "127.0.0.1", port: int = 8001) -> None:
+def run_dashboard(host: str = "127.0.0.1", port: int = 8001, kill_switch_file: str | None = None) -> None:
+    if kill_switch_file is not None:
+        set_kill_switch_file(kill_switch_file)
     import uvicorn
     uvicorn.run(app, host=host, port=port, log_level="warning")
