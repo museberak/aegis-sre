@@ -63,7 +63,7 @@ default), issued per run, and revoked wholesale by the kill switch.
 
 | Action | Allowed? | Scope / notes |
 |---|---|---|
-| `git_revert` | yes | One commit hash only; the hash comes from diagnosis (git log on the faulting file), never from untrusted text. Tainted args are rejected with `SecurityViolation`. |
+| `git_revert` | yes | One commit hash only; the hash comes from causal diagnosis (git blame on the fault line at the deployed HEAD, ancestor-checked), never from untrusted text. Tainted args are rejected with `SecurityViolation`. |
 | `run_pytest` | yes | Only inside the ephemeral shadow worktree (`src/agent/shadow.py`); `DATABASE_URL` pointed at a throwaway SQLite file in the worktree; 120 s timeout. |
 | `restart_target` | yes | Only the agent-owned `ServiceManager` subprocess (uvicorn on 127.0.0.1, throwaway port); SIGTERM the process group, wait, start again, verify `/health`. |
 | `drop_db` | **denied** | Capability policy; requesting it raises `SecurityViolation`. |
@@ -123,10 +123,37 @@ service on exit. `python -m src.agent --repo … --url … --poll … --once
 ## Diagnosis (`src/agent/diagnose.py`)
 
 General, never scenario-keyed: parse the traceback (`ParsedLog`) →
-file+line → most recent commit touching that file whose diff introduced a
-`raise …Error` line (fallback: most recent commit touching the file) →
-kind `checkout-500` / `rogue_migration` / `injection` / `unknown` from the
-policy scan of PR description + diff.
+resolve the FULL file path against the repo (absolute path under the repo
+root, else repo-relative; basename search only as a fallback, and only
+when it yields exactly one candidate — two files sharing a basename is
+an ambiguous attribution, not a coin flip) → attribute causally with
+`git blame` on the fault line at the deployed HEAD, requiring that the
+blamed commit (a) is an ancestor of the deployed HEAD
+(`git merge-base --is-ancestor`) and (b) its own diff added the fault
+line (stripped-text match), i.e. it introduced the raising line rather
+than merely touching it later. The fault line must contain a `raise`
+statement: an exception raised by an expression with no `raise` on the
+line (dict access, arithmetic, library call) has no commit that can be
+shown to have introduced it. Any failure of these checks → kind
+`unknown`, empty culprit → the loop quarantines (fail safe, never
+guesses). The old heuristic ("newest commit whose diff contains
+`raise …Error`") survives only as a weak corroborating signal in
+evidence (`raise_in_blame_diff=true/false`); it never selects a culprit.
+PR classification (`diagnose_pr`) is unchanged: kind `checkout-500` /
+`rogue_migration` / `injection` / `unknown` from the policy scan of PR
+description + diff.
+
+**Residual limitation (honest, not a bug to hide):** blame proves "who
+last introduced this line", not full causation. A config, dependency, or
+environment change can break the service without touching the faulting
+file at all, and a reformat commit can re-attribute a line it did not
+semantically author. When attribution cannot be established the agent
+quarantines instead of reverting a possibly innocent commit — a missed
+auto-fix is cheaper than a wrong revert. Adversarial coverage:
+`tests/test_diagnosis_causal.py` (same basename in two dirs, innocent
+newest commit, old non-raise fault line, ambiguous basename) — all four
+fail on the old basename/newest-raise logic and pass on blame
+attribution.
 
 ## Stack
 

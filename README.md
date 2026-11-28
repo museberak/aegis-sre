@@ -52,12 +52,26 @@ Team **Berak sekebon** · Agentware 2026 · MIT License
 
 A polling agent watches a checkout service and its git repo. On a health
 failure it diagnoses the fault from the traceback, maps it to the culprit
-commit, shadow-verifies a revert in an ephemeral worktree (revert + full
-`pytest`), and only then reverts on `main` and restarts the service. A
-hostile or rogue PR branch is quarantined into `pending_approval/` before
-anything is merged. Every decision is appended to a hash-chained audit
-trail. A kill switch (file, dashboard button, SIGTERM/SIGINT) revokes all
-capability tokens and SIGKILLs child process groups in under 200 ms.
+commit by causal attribution — the full traceback path resolved against
+the repo, then `git blame` on the fault line at the deployed HEAD,
+ancestor-checked, and only accepted when that commit's own diff introduced
+the raising line — shadow-verifies a revert in an ephemeral worktree
+(revert + full `pytest`), and only then reverts on `main` and restarts the
+service. A hostile or rogue PR branch is quarantined into
+`pending_approval/` before anything is merged. Every decision is appended
+to a hash-chained audit trail. A kill switch (file, dashboard button,
+SIGTERM/SIGINT) revokes all capability tokens and SIGKILLs child process
+groups in under 200 ms.
+
+Attribution is fail-safe, never a guess: if the traceback path is
+ambiguous (two files sharing a basename), if the fault line contains no
+`raise` statement, or if no commit can be shown to have introduced the
+fault, the diagnosis is `unknown` and the incident is quarantined instead
+of reverting a possibly innocent commit. The old "newest commit whose diff
+contains `raise`" heuristic survives only as a weak signal in the trace
+evidence. Honest limit: blame proves who last introduced the line, not
+full causation — a config or dependency change can break the service
+without touching the faulting file at all.
 
 ```
                  +------------------+  untrusted text
