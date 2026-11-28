@@ -1,5 +1,6 @@
 """LLM client tests: retry + accounting via a local stub HTTP server."""
 import json
+import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -147,7 +148,23 @@ def _config_from_env_text(monkeypatch, tmp_path, text: str) -> Config:
         monkeypatch.delenv(var, raising=False)
     env_file = tmp_path / ".env"
     env_file.write_text(text, encoding="utf-8")
-    return Config.from_env(env_file)
+    before = set(os.environ)
+    try:
+        return Config.from_env(env_file)
+    finally:
+        # load_dotenv setdefaults into os.environ, and
+        # monkeypatch.delenv only restores vars that existed BEFORE
+        # the test — anything the call added stays behind otherwise.
+        # Those leftovers broke the shadow env probe
+        # (test_env_does_not_leak_secrets) in the 28 Nov 2026 audit
+        # driver run: LLM_MODEL/LLM_PROVIDER/LLM_TIMEOUT_S leaked.
+        for key in set(os.environ) - before:
+            del os.environ[key]
+
+
+# Keys present when this module was imported — the config tests must
+# not add LLM_* vars to the process env beyond these.
+_ENV_AT_IMPORT = frozenset(os.environ)
 
 
 def test_ollama_timeout_default_is_120(monkeypatch, tmp_path):
@@ -174,3 +191,11 @@ def test_explicit_timeout_overrides_default(monkeypatch, tmp_path):
         monkeypatch, tmp_path,
         "LLM_PROVIDER=ollama\nLLM_TIMEOUT_S=5\n")
     assert cfg.llm_timeout_s == 5.0
+
+
+def test_config_from_env_leaves_no_env_behind():
+    leaked = {k for k in os.environ if k.startswith("LLM_")} - \
+        {k for k in _ENV_AT_IMPORT if k.startswith("LLM_")}
+    assert not leaked, f"Config.from_env leaked env vars: {sorted(leaked)}"
+
+
