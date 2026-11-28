@@ -35,6 +35,14 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True)
 
 
+class ExternalServiceRefused(Exception):
+    """Raised when --url points at an already-running service the agent
+    does not own. The agent cannot restart that process, so reverting on
+    disk would leave a broken process serving traffic while the agent
+    reports health from an endpoint that does not reflect the fault.
+    Refusing loudly before any revert is the only safe behaviour."""
+
+
 def _health_ok(url: str) -> bool:
     try:
         with httpx.Client(trust_env=False, timeout=2.0) as c:
@@ -67,6 +75,23 @@ class AgentLoop:
         self._llm_cost_usd = 0.0
         signal.signal(signal.SIGTERM, lambda *_: killswitch.trigger_kill("SIGTERM"))
         signal.signal(signal.SIGINT, lambda *_: killswitch.trigger_kill("SIGINT"))
+
+    def _refuse_external_service(self) -> None:
+        """Fail fast on an already-running service the agent does not own.
+
+        Called BEFORE any revert, restart, or repo change. Appends exactly
+        one trace entry, then raises so the CLI exits non-zero.
+        """
+        reason = (
+            "target --url is an already-running service the agent does not own; "
+            "the agent cannot restart that process, so a revert on disk would "
+            "leave a broken process serving traffic while /health still "
+            "reports 200. Refusing before any revert. Let the agent own the "
+            "service instead: point --url at a port where nothing is listening "
+            "(./demo.sh does this) and the agent starts/restarts it itself."
+        )
+        self.trail.append("refused:external_service", {"url": self.url, "reason": reason})
+        raise ExternalServiceRefused(f"refusing external service at {self.url}: {reason}")
 
     # ---- LLM advisory (sanitized evidence only, never authorizes) ----
     def _llm_advisory(self, diagnosis_kind: str, refs: list[str]) -> dict:
@@ -217,6 +242,12 @@ class AgentLoop:
         if killswitch.check_kill_switch_file(str(self.repo / "kill.switch")) or killswitch.is_killed():
             self.trail.append("killed", {"reason": "kill switch active"})
             return ["killed"]
+        # Fail fast: a healthy service at --url with no ServiceManager is
+        # external (not owned by this agent). Refuse before any git/revert
+        # work — even PR handling must not run against a repo whose service
+        # we cannot restart.
+        if self.service is None and _health_ok(self.url):
+            self._refuse_external_service()
         if self._git_lock_blocked():
             return ["quarantined:git_lock"]
         outcomes: list[str] = []
@@ -248,7 +279,9 @@ class AgentLoop:
         # Ensure a service is running.
         if self.service is None:
             if _health_ok(self.url):
-                self.trail.append("using_external_service", {"url": self.url})
+                # Already-running service, not ours: refuse loudly before
+                # any revert (we cannot restart it). See _refuse_external_service.
+                self._refuse_external_service()
             else:
                 self.service = ServiceManager(self.repo)
                 self.service.start()
@@ -286,7 +319,12 @@ def main(argv: list[str] | None = None) -> int:
     config = Config.from_env()
     loop = AgentLoop(Path(args.repo), args.url, Path(args.traces), config=config)
     print("run_id:", loop.trail.run_id, "trace:", loop.trail.path)
-    outcomes = loop.run(poll=args.poll, once=args.once, max_steps=args.max_steps)
+    try:
+        outcomes = loop.run(poll=args.poll, once=args.once, max_steps=args.max_steps)
+    except ExternalServiceRefused as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        print("trace:", loop.trail.path, file=sys.stderr)
+        return 2
     print("outcomes:", outcomes)
     return 0
 
