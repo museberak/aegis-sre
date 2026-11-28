@@ -25,7 +25,8 @@ Team **Berak sekebon** · Agentware 2026 · MIT License
   `killed` event). Kill switch re-measured fresh 28 Nov: **median
   16.3 ms wall time under real load (min 10.8 ms, max 68.9 ms over 14
   rounds, 2 sessions; trigger internal ~0.1–0.2 ms, budget 200 ms)** —
-  Fase 3's measurement, committed as `ac31334`; Fase 1's own single run
+  Fase 3's measurement, committed as `ac31334` (superseded by the audit
+  re-measurement in the next bullet); Fase 1's own single run
   (10.53–11.12 ms) corroborates the low end. The earlier 1.17 ms figure
   was measured with the lighter pre-Fase-3 test setup. Clean-room clone-to-green (HEAD `23dbb90`):
   **150.7 s total** (150.2 s on `b1641c6`, 168.5 s on `cf1e35c`).
