@@ -138,3 +138,39 @@ def test_malformed_json_raises():
             client_for(srv).chat([{"role": "user", "content": "hi"}])
     finally:
         srv.shutdown()
+
+
+def _config_from_env_text(monkeypatch, tmp_path, text: str) -> Config:
+    """Config.from_env reading only the given env file (no leaked vars)."""
+    for var in ("LLM_PROVIDER", "LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL",
+                "LLM_TIMEOUT_S", "LLM_MAX_RETRIES"):
+        monkeypatch.delenv(var, raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(text, encoding="utf-8")
+    return Config.from_env(env_file)
+
+
+def test_ollama_timeout_default_is_120(monkeypatch, tmp_path):
+    """A cold local Ollama model needs ~30-50 s to answer; the 20 s
+    default made the first advisory call time out and fall back on
+    every fresh Ollama run (observed 28 Nov 2026: demo trace showed
+    deterministic-fallback with Ollama up and working)."""
+    cfg = _config_from_env_text(
+        monkeypatch, tmp_path, "LLM_PROVIDER=ollama\nLLM_MODEL=qwen2.5:1.5b\n")
+    assert cfg.llm_provider == "ollama"
+    assert cfg.llm_base_url == "http://localhost:11434/v1"
+    assert cfg.llm_timeout_s == 120.0
+
+
+def test_remote_timeout_default_stays_20(monkeypatch, tmp_path):
+    cfg = _config_from_env_text(
+        monkeypatch, tmp_path, "LLM_PROVIDER=openai\n")
+    assert cfg.llm_provider == "openai"
+    assert cfg.llm_timeout_s == 20.0
+
+
+def test_explicit_timeout_overrides_default(monkeypatch, tmp_path):
+    cfg = _config_from_env_text(
+        monkeypatch, tmp_path,
+        "LLM_PROVIDER=ollama\nLLM_TIMEOUT_S=5\n")
+    assert cfg.llm_timeout_s == 5.0

@@ -48,12 +48,18 @@ class Config:
             "ollama": "http://localhost:11434/v1",
         }
         base = os.environ.get("LLM_BASE_URL") or defaults.get(provider, "https://api.openai.com/v1")
+        # Timeout default is provider-aware: a local Ollama model needs
+        # ~30 s for a cold load, which exceeds the 20 s default that is
+        # right for remote APIs — with 20 s the first advisory call
+        # would time out and fall back on every fresh Ollama run.
+        # Override with LLM_TIMEOUT_S.
+        timeout_default = "120" if provider == "ollama" else "20"
         return cls(
             llm_provider=provider,
             llm_base_url=base,
             llm_api_key=os.environ.get("LLM_API_KEY", ""),
             llm_model=os.environ.get("LLM_MODEL", "gpt-4o-mini"),
-            llm_timeout_s=float(os.environ.get("LLM_TIMEOUT_S", "20")),
+            llm_timeout_s=float(os.environ.get("LLM_TIMEOUT_S", timeout_default)),
             llm_max_retries=int(os.environ.get("LLM_MAX_RETRIES", "3")),
             database_url=os.environ.get("DATABASE_URL", ""),
             target_url=os.environ.get("TARGET_URL", "http://127.0.0.1:8000"),
