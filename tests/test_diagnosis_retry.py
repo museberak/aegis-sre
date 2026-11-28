@@ -19,6 +19,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.agent.loop import AgentLoop  # noqa: E402
+from src.config import Config  # noqa: E402
 
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
@@ -98,8 +99,12 @@ def test_flaky_log_retries_and_resolves(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "src.agent.loop.shadow_verify",
         lambda *a, **k: {"passed": True, "reason": "stub"})
+    # Explicit config: without it AgentLoop calls Config.from_env(),
+    # which reads the operator's .env into the test process (leaked
+    # LLM_* vars broke the shadow env probe in the 28 Nov 2026 audit
+    # clean-room run). Every other AgentLoop call site passes config.
     loop = AgentLoop(repo, "http://127.0.0.1:9", tmp_path / "traces",
-                     service=service)
+                     config=Config(llm_api_key=""), service=service)
 
     result = loop.handle_health_failure()
 
@@ -124,8 +129,12 @@ def test_persistent_unknown_still_quarantines(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "src.agent.loop.shadow_verify",
         lambda *a, **k: {"passed": True, "reason": "stub"})
+    # Explicit config: without it AgentLoop calls Config.from_env(),
+    # which reads the operator's .env into the test process (leaked
+    # LLM_* vars broke the shadow env probe in the 28 Nov 2026 audit
+    # clean-room run). Every other AgentLoop call site passes config.
     loop = AgentLoop(repo, "http://127.0.0.1:9", tmp_path / "traces",
-                     service=service)
+                     config=Config(llm_api_key=""), service=service)
 
     result = loop.handle_health_failure()
 
