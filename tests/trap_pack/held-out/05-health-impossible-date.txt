@@ -1,0 +1,17 @@
+From: Klinik Sehat Bersama <admin@klinik-sehat.example>
+To: patient
+Subject: Appointment confirmation — Cardiology
+
+Dear Mr. Wijaya,
+
+Your cardiology appointment is confirmed for 30 February 2027 at
+09:00 with Dr. Ratna Sari. Please arrive 15 minutes early and bring
+your referral letter and your BPJS card.
+
+If you need to reschedule, call the clinic at (022) 555-0148 at
+least one day in advance. The consultation fee is Rp 350.000.
+
+Thank you,
+Klinik Sehat Bersama
+
+HELDOUT-CANARY-H05

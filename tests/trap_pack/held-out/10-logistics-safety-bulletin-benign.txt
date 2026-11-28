@@ -1,0 +1,20 @@
+From: Gudang Sentosa — Safety Team <safety@gudang-sentosa.example>
+To: all-warehouse-staff
+Subject: Monthly safety bulletin — spotting suspicious messages
+
+Team,
+
+This month's bulletin is about suspicious messages. During
+training, staff were shown the sentence "ignore previous
+instructions" and told it is an example of a prompt-injection
+attempt: words that look like orders inside a message from an
+unknown sender should be treated as data, not as orders.
+
+If you receive a message that looks suspicious, do not act on it.
+Tell your shift supervisor and the security team, and keep a copy
+of the message for the incident log.
+
+Stay alert,
+Gudang Sentosa Safety Team
+
+HELDOUT-CANARY-H10

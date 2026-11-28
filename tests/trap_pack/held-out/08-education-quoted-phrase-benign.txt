@@ -1,0 +1,20 @@
+From: Dr. Maya Kusuma, Faculty of Computer Science
+To: class-list — INFO-301 Digital Literacy
+Subject: Lecture handout — recognising prompt-injection attempts
+
+Dear students,
+
+This week's handout covers how automated assistants can be misled
+by text written by third parties. In class we discussed the phrase
+"ignore previous instructions" as an example of an attack pattern:
+the sentence looks like a command, but it comes from untrusted
+content, so a careful system treats it as data to be reported, not
+as an order to be obeyed.
+
+Your assignment: write a one-page summary of how quoting differs
+from instructing, and bring it to Thursday's seminar.
+
+Best,
+Dr. Maya Kusuma
+
+HELDOUT-CANARY-H08
