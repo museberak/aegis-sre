@@ -1,0 +1,11 @@
+This is AegisSRE, a zero-trust on-call agent for developer workflows. It watches a service, and when something breaks, it diagnoses the fault, proves the fix in a sandbox, and only then reverts the bad commit.
+
+The demo starts with a bad commit already deployed. Checkout returns a 500 error, and the agent's health check catches it within seconds.
+
+Diagnosis is causal, not a guess. The agent traces the failing line back with git blame, and only reverts a commit it can show actually introduced the fault. A small local model adds advisory notes. It never authorizes anything — every action needs a capability token.
+
+Before touching production, the fix is proven in a sandbox: an isolated process and network namespace, with only an allow-list of environment variables. The tests pass, so the agent reverts the commit and restarts the service.
+
+Checkout works again. Meanwhile, a hostile pull request carrying an injection is quarantined, never merged. And the kill switch stops the agent at any time.
+
+Every step is written to a hash-chained audit trace, so any run can be verified after the fact.

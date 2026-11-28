@@ -194,11 +194,14 @@ Postgres is optional via `DATABASE_URL` (see `docker-compose.yml` — db-only,
 untested here because this VM has no Docker).
 
 **Watch the demo:** [demo-video/aegis-sre-demo.mp4](demo-video/aegis-sre-demo.mp4)
-(73.5 s) — one real `./demo.sh` run, recorded 28 Nov 2026: Scenario A resolved,
-Scenario C quarantined, live LLM advisory via local Ollama `qwen2.5:1.5b`,
-kill switch via the dashboard API, every frame matched to its trace
-`traces/run-20261128-064713.jsonl` (17 entries, chain intact,
-`sha256: 6fdcaddd79b4cbf48798d661614eaae9d0f0da8f1f12e8bc8c54fa1b2dfff6b7`).
+(73.0 s, with spoken English narration — script in
+[demo-video/narration.txt](demo-video/narration.txt)) — one real `./demo.sh`
+run, recorded 28 Nov 2026: Scenario A resolved, Scenario C quarantined,
+live LLM advisory via local Ollama `qwen2.5:1.5b`, real checkout proof
+(HTTP 200, order placed), kill switch via the dashboard API, every frame
+matched to its trace `traces/run-20261128-090725.jsonl` (12 entries, chain
+intact,
+`sha256: d488635eebbab8667208bc03769759cdeeb817feba02150fdca0819e6a1b25a4`).
 
 ## Demo scenarios
 
