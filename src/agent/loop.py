@@ -53,6 +53,22 @@ def _health_ok(url: str) -> bool:
         return False
 
 
+def _sanitize_quarantine_id(pr_id: object) -> str:
+    """Map an attacker-controlled PR id to a safe quarantine filename stem.
+
+    Never lets the id escape pending_approval/ as a path: strip every
+    character outside [A-Za-z0-9._-] (slashes, backslashes, NUL, control
+    chars, unicode look-alikes such as U+FF0F fullwidth solidus and
+    U+2024 one-dot-leader all become "_"), drop leading/trailing dots
+    and underscores (so ".." can never climb out), cap at 120 chars,
+    and fall back to "unknown" when nothing survives. Truncation happens
+    after the strip, so the result always starts with [A-Za-z0-9-]
+    (the strip already removed every leading dot/underscore) and can
+    never be "." or "..".
+    """
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(pr_id)).strip("._")[:120] or "unknown"
+
+
 class AgentLoop:
     def __init__(self, repo: Path, url: str, traces_dir: Path, config: Config | None = None,
                  service: ServiceManager | None = None):
@@ -138,12 +154,16 @@ class AgentLoop:
     def _quarantine(self, pr_id: str, branch: str, diagnosis, extra: dict | None = None) -> Path:
         qdir = self.repo / "pending_approval"
         qdir.mkdir(exist_ok=True)
-        # pr_id comes from the PR manifest — attacker-controlled text.
-        # Never let it escape pending_approval/ as a path: strip every
-        # character outside [A-Za-z0-9._-], drop leading/trailing dots
-        # (so ".." can never climb out), and fall back to "unknown".
-        safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", str(pr_id)).strip("._")[:120] or "unknown"
+        safe_id = _sanitize_quarantine_id(pr_id)
         dest = qdir / f"{safe_id}.json"
+        # Two different ids can sanitize to the same name ("a/b" and
+        # "a_b"); a blind overwrite would destroy the first PR's
+        # evidence. Suffix until free — the demo path (hostile-001)
+        # never collides, so its exact name is preserved.
+        n = 2
+        while dest.exists():
+            dest = qdir / f"{safe_id}-{n}.json"
+            n += 1
         dest.write_text(json.dumps({
             "pr_id": pr_id, "branch": branch, "kind": diagnosis.kind,
             "evidence": diagnosis.evidence, **(extra or {}),
