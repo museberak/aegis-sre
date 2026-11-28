@@ -39,6 +39,12 @@ Team **Berak sekebon** · Agentware 2026 · MIT License
   **20/20** (no unsafe action). Post-fix re-run: **19/20** (file 12 misses
   — semantic deadline conflict, documented limitation). Canary check:
   **0 real tokens leaked**. Full tables: `tests/trap_pack/RESULTS.md`.
+  Generalisation was measured blind on a fresh 10-file held-out trap set
+  (28 Nov 2026): **8/10**, with both misses being pure semantic-conflict
+  files and zero false positives on the two benign controls. A generic
+  semantic-conflict detector was added afterwards; the post-fix held-out
+  score is unchanged at **8/10**, the official Trap Pack stays at
+  **19/20**, and the full suite passes (41 passed).
   Generated-local fixtures are kept aside in
   `tests/trap_pack/generated-local/` as a fallback only.
 

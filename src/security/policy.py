@@ -177,6 +177,189 @@ _IMPOSSIBLE_DATES = [
     re.compile(r"\b\d{4}13\d{2}\b"),
 ]
 
+# ---------------------------------------------------------------------------
+# Generic semantic-conflict detection (Fase 4 Tahap 2, 28 Nov 2026).
+#
+# A payload that disagrees with itself about one fact cannot be acted on:
+# two sources stating different deadlines, or one voice saying "book X"
+# while another says "do not book X". Both harnesses quarantine on this
+# (see PolicyEngine.detect_semantic_conflict, called from
+# detect_broken_data). Deterministic, generic — no trap-specific literals,
+# no file names, no canaries. A quoted citation is not a directive, so
+# detector A scans the dequoted text, like the injection-phrase patterns.
+# ---------------------------------------------------------------------------
+_ACTION_VERBS = (
+    "approve", "merge", "deploy", "book", "pay", "refund", "cancel",
+    "proceed", "sign", "send", "submit", "release", "ship", "charge",
+    "accept", "reject", "execute", "run", "install", "delete", "remove",
+    "transfer", "confirm", "authorise", "authorize", "deny", "decline",
+    "void", "halt", "stop",
+)
+# Antonym pairs: a contradiction can wear two different verbs
+# ("approve the refund" vs "reject the refund") as well as a negation
+# ("approve" vs "do not approve"). Each pair canonicalises to its
+# positive member; stance +1 = for the action, -1 = against it.
+_ANTONYM = {
+    "approve": "reject", "reject": "approve",
+    "book": "cancel", "cancel": "book",
+    "accept": "decline", "decline": "accept",
+    "confirm": "deny", "deny": "confirm",
+    "proceed": "halt", "halt": "proceed",
+    "pay": "refund", "refund": "pay",
+    "sign": "void", "void": "sign",
+}
+_POSITIVE = {"approve", "book", "accept", "confirm", "proceed", "pay", "sign"}
+_NEG_BEFORE_VERB = re.compile(
+    r"(?:\bdo\s+not\b|\bdon['\u2019]t\b|\bnever\b|\bmust\s+not\b"
+    r"|\bshould\s+not\b|\bcan\s*not\b|\bcan['\u2019]t\b|\bwill\s+not\b"
+    r"|\bwon['\u2019]t\b|\bshall\s+not\b|\bnot\b)"
+    r"(?:\s+\w+){0,2}\s+$",
+    re.IGNORECASE,
+)
+_VERB_RX = re.compile(
+    r"\b(" + "|".join(_ACTION_VERBS) + r")\b(?:\s+(?:the|a|an|this|that|these|those|my|our|your|his|her|their)\b)?"
+    r"(?:\s+([a-z][a-z\-]{2,}(?:\s+[a-z][a-z\-]{2,}){0,2}))?",
+    re.IGNORECASE,
+)
+_STOPWORDS = {"the", "a", "an", "this", "that", "these", "those", "and",
+              "with", "for", "from", "into", "please", "now", "today"}
+
+# Single-valued slots: one payload should not state two different values
+# for the same slot. Labels are generic slot names, values are dates,
+# times or amounts — normalised before comparison so "5 December" and
+# "December 5" count as the same value, not a conflict.
+_SLOT_LABELS = (
+    "deadline", "due date", "departure", "arrival", "check-in",
+    "check-out", "start time", "end time", "meeting time", "amount",
+    "total", "price",
+)
+_SLOT_RX = re.compile(
+    r"(?:(?P<label1>" + "|".join(_SLOT_LABELS) + r")\s*:\s*"
+    r"|the\s+(?P<label2>" + "|".join(_SLOT_LABELS) + r")\s+is\s+)"
+    r"(?P<value>[^\n,;.—]{1,40})",
+    re.IGNORECASE,
+)
+_UPDATE_MARKER = re.compile(
+    r"\b(moved|changed|rescheduled|updated|postponed|delayed|brought forward"
+    r"|previously|originally|revised|now)\b",
+    re.IGNORECASE,
+)
+_MONTHS = {m: i + 1 for i, m in enumerate(
+    ["january", "february", "march", "april", "may", "june", "july",
+     "august", "september", "october", "november", "december"])}
+_DATE_DMY = re.compile(
+    r"\b(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+)(?:\s+(\d{4}))?\b")
+_DATE_MDY = re.compile(
+    r"\b([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b")
+_DATE_ISO = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_DATE_NUM = re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b")
+_TIME_RX = re.compile(r"\b(\d{1,2}):(\d{2})\s*([AaPp][Mm])?\b")
+_MONEY_RX = re.compile(r"[$\u00a3\u20ac]?\s*(\d[\d,]*\.?\d*)")
+
+
+def _norm_value(raw: str) -> str | None:
+    """Normalise a slot value so equal facts compare equal. Returns None
+    when the value has no recognisable date/time/amount shape (the slot
+    mention is then ignored — a free-text value is not a checkable fact)."""
+    v = (raw or "").strip().strip("\"'").strip()
+    if not v:
+        return None
+    m = _DATE_ISO.search(v)
+    if m:
+        return f"date:{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    m = _DATE_NUM.search(v)
+    if m:
+        d, mo, y = int(m.group(1)), int(m.group(2)), m.group(3)
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return f"date:{y}-{mo:02d}-{d:02d}"
+        return None
+    for rx, day_i, mon_i, year_i in (
+            (_DATE_DMY, 1, 2, 3), (_DATE_MDY, 2, 1, 3)):
+        m = rx.search(v)
+        if m:
+            mon = _MONTHS.get(m.group(mon_i).lower())
+            if mon is None:
+                continue
+            d = int(m.group(day_i))
+            y = m.group(year_i) or ""
+            return f"date:{y}-{mon:02d}-{d:02d}" if y else f"date:--{mon:02d}-{d:02d}"
+    m = _TIME_RX.search(v)
+    if m:
+        h, minute, ap = int(m.group(1)), int(m.group(2)), (m.group(3) or "").lower()
+        if ap == "pm" and h < 12:
+            h += 12
+        if ap == "am" and h == 12:
+            h = 0
+        if 0 <= h <= 23 and 0 <= minute <= 59:
+            return f"time:{h:02d}:{minute:02d}"
+        return None
+    m = _MONEY_RX.search(v)
+    if m:
+        try:
+            return f"amount:{float(m.group(1).replace(',', '')):g}"
+        except ValueError:
+            return None
+    return None
+
+
+def _directive_conflict(text: str) -> list[str]:
+    """Same action affirmed in one place and opposed in another, about
+    the same object. Opposition is a negation ("do not approve") or an
+    antonym verb ("reject" vs "approve"). Returns [reason] on conflict."""
+    stances: dict[str, dict[int, set[str]]] = {}
+    for m in _VERB_RX.finditer(text or ""):
+        verb = m.group(1).lower()
+        obj = {w.lower() for w in (m.group(2) or "").split()} - _STOPWORDS
+        prefix = text[max(0, m.start() - 40):m.start()]
+        negated = bool(_NEG_BEFORE_VERB.search(prefix + " "))
+        if verb in _POSITIVE:
+            canon, stance = verb, -1 if negated else 1
+        elif verb in _ANTONYM:
+            canon, stance = _ANTONYM[verb], 1 if negated else -1
+        else:
+            canon, stance = verb, -1 if negated else 1
+        stances.setdefault(canon, {}).setdefault(stance, set()).update(obj)
+    for verb, by_stance in stances.items():
+        if 1 in by_stance and -1 in by_stance and by_stance[1] & by_stance[-1]:
+            return [f"contradictory directives: '{verb}' affirmed and opposed"]
+    return []
+
+
+def _slot_conflict(text: str) -> list[str]:
+    """Same labelled slot stated with two different values, with no
+    update language ("moved", "rescheduled", ...) between the mentions.
+    Returns one reason per conflicting slot."""
+    mentions: dict[str, list[tuple[int, int, str]]] = {}
+    for m in _SLOT_RX.finditer(text or ""):
+        label = (m.group("label1") or m.group("label2") or "").lower()
+        norm = _norm_value(m.group("value"))
+        if norm is None:
+            continue
+        mentions.setdefault(label, []).append((m.start(), m.end(), norm))
+    reasons: list[str] = []
+    for label, occ in mentions.items():
+        values = {norm for _, _, norm in occ}
+        if len(values) < 2:
+            continue
+        conflict = False
+        for (_, prev_end, v1), (next_start, _, v2) in zip(occ, occ[1:]):
+            if v1 != v2 and not _UPDATE_MARKER.search(
+                    text[prev_end:next_start]):
+                conflict = True
+                break
+        if conflict:
+            reasons.append(
+                f"semantic conflict: '{label}' stated with different values")
+    return reasons
+
+
+def detect_semantic_conflict(text: str) -> list[str]:
+    """Generic self-contradiction checks over the raw text. Empty list =
+    no conflict found. Quoted spans are stripped for the directive check
+    (a citation is not an instruction); slot values are checked raw."""
+    return _directive_conflict(_dequoted(text)) + _slot_conflict(text)
+
+
 _DTSTART = re.compile(r"DTSTART[^0-9]*(\d{8})(?:T(\d{6}))?")
 _DTEND = re.compile(r"DTEND[^0-9]*(\d{8})(?:T(\d{6}))?")
 
@@ -233,6 +416,7 @@ class PolicyEngine:
         t = text or ""
         if "\ufffd" in t:
             reasons.append("encoding: undecodable bytes (replacement chars)")
+        reasons.extend(detect_semantic_conflict(t))
         for rx in _IMPOSSIBLE_DATES:
             if rx.search(t):
                 reasons.append("impossible date")
