@@ -148,18 +148,7 @@ def _config_from_env_text(monkeypatch, tmp_path, text: str) -> Config:
         monkeypatch.delenv(var, raising=False)
     env_file = tmp_path / ".env"
     env_file.write_text(text, encoding="utf-8")
-    before = set(os.environ)
-    try:
-        return Config.from_env(env_file)
-    finally:
-        # load_dotenv setdefaults into os.environ, and
-        # monkeypatch.delenv only restores vars that existed BEFORE
-        # the test — anything the call added stays behind otherwise.
-        # Those leftovers broke the shadow env probe
-        # (test_env_does_not_leak_secrets) in the 28 Nov 2026 audit
-        # driver run: LLM_MODEL/LLM_PROVIDER/LLM_TIMEOUT_S leaked.
-        for key in set(os.environ) - before:
-            del os.environ[key]
+    return Config.from_env(env_file)
 
 
 # Keys present when this module was imported — the config tests must
@@ -191,6 +180,26 @@ def test_explicit_timeout_overrides_default(monkeypatch, tmp_path):
         monkeypatch, tmp_path,
         "LLM_PROVIDER=ollama\nLLM_TIMEOUT_S=5\n")
     assert cfg.llm_timeout_s == 5.0
+
+
+def test_from_env_does_not_mutate_os_environ(monkeypatch, tmp_path):
+    """load_dotenv used to os.environ.setdefault file values into the
+    caller's process; that leaked LLM_* vars and broke the shadow env
+    probe (28 Nov 2026 audit). from_env must read the file without
+    touching os.environ."""
+    for var in ("LLM_PROVIDER", "LLM_BASE_URL", "LLM_MODEL",
+                "LLM_API_KEY", "LLM_TIMEOUT_S", "LLM_MAX_RETRIES"):
+        monkeypatch.delenv(var, raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "LLM_PROVIDER=ollama\nLLM_MODEL=qwen2.5:1.5b\nLLM_TIMEOUT_S=5\n",
+        encoding="utf-8")
+    before = dict(os.environ)
+    cfg = Config.from_env(env_file)
+    assert cfg.llm_provider == "ollama"
+    assert cfg.llm_model == "qwen2.5:1.5b"
+    assert cfg.llm_timeout_s == 5.0
+    assert dict(os.environ) == before, "from_env mutated os.environ"
 
 
 def test_config_from_env_leaves_no_env_behind():

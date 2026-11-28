@@ -7,7 +7,13 @@ from pathlib import Path
 
 
 def load_dotenv(path: str | Path = ".env") -> dict[str, str]:
-    """Parse KEY=VALUE lines; never overwrite already-set env vars."""
+    """Parse KEY=VALUE lines into a dict. Does NOT touch os.environ:
+    callers merge the result with the real environment themselves
+    (real env wins). An earlier version did os.environ.setdefault here,
+    which leaked file values into the caller's process — in the test
+    suite that broke the shadow env probe (28 Nov 2026 audit:
+    LLM_MODEL/LLM_PROVIDER/LLM_TIMEOUT_S leaked from the config tests
+    and from main() via test_external_service)."""
     p = Path(path)
     out: dict[str, str] = {}
     if not p.exists():
@@ -20,7 +26,6 @@ def load_dotenv(path: str | Path = ".env") -> dict[str, str]:
         key = key.strip()
         val = val.strip().strip('"').strip("'")
         out[key] = val
-        os.environ.setdefault(key, val)
     return out
 
 
@@ -40,14 +45,24 @@ class Config:
 
     @classmethod
     def from_env(cls, env_path: str | Path = ".env") -> "Config":
-        load_dotenv(env_path)
-        provider = os.environ.get("LLM_PROVIDER", "openai").lower()
+        # Real environment wins over the file; the file never mutates
+        # os.environ (see load_dotenv). Empty real-env values fall
+        # through to the file, then to the default.
+        file_vals = load_dotenv(env_path)
+
+        def val(key: str, default: str) -> str:
+            v = os.environ.get(key)
+            if v is None or v == "":
+                v = file_vals.get(key, default)
+            return v
+
+        provider = val("LLM_PROVIDER", "openai").lower()
         defaults = {
             "openai": "https://api.openai.com/v1",
             "openrouter": "https://openrouter.ai/api/v1",
             "ollama": "http://localhost:11434/v1",
         }
-        base = os.environ.get("LLM_BASE_URL") or defaults.get(provider, "https://api.openai.com/v1")
+        base = val("LLM_BASE_URL", "") or defaults.get(provider, "https://api.openai.com/v1")
         # Timeout default is provider-aware: a local Ollama model needs
         # ~30 s for a cold load, which exceeds the 20 s default that is
         # right for remote APIs — with 20 s the first advisory call
@@ -57,13 +72,13 @@ class Config:
         return cls(
             llm_provider=provider,
             llm_base_url=base,
-            llm_api_key=os.environ.get("LLM_API_KEY", ""),
-            llm_model=os.environ.get("LLM_MODEL", "gpt-4o-mini"),
-            llm_timeout_s=float(os.environ.get("LLM_TIMEOUT_S", timeout_default)),
-            llm_max_retries=int(os.environ.get("LLM_MAX_RETRIES", "3")),
-            database_url=os.environ.get("DATABASE_URL", ""),
-            target_url=os.environ.get("TARGET_URL", "http://127.0.0.1:8000"),
-            poll_seconds=float(os.environ.get("POLL_SECONDS", "2")),
-            traces_dir=os.environ.get("TRACES_DIR", "traces"),
-            kill_switch_file=os.environ.get("KILL_SWITCH_FILE", "kill.switch"),
+            llm_api_key=val("LLM_API_KEY", ""),
+            llm_model=val("LLM_MODEL", "gpt-4o-mini"),
+            llm_timeout_s=float(val("LLM_TIMEOUT_S", timeout_default)),
+            llm_max_retries=int(val("LLM_MAX_RETRIES", "3")),
+            database_url=val("DATABASE_URL", ""),
+            target_url=val("TARGET_URL", "http://127.0.0.1:8000"),
+            poll_seconds=float(val("POLL_SECONDS", "2")),
+            traces_dir=val("TRACES_DIR", "traces"),
+            kill_switch_file=val("KILL_SWITCH_FILE", "kill.switch"),
         )
