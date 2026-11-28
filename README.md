@@ -212,6 +212,11 @@ Run `./demo.sh` (Scenario A + C together), or inject scenarios manually:
 - **Scenario A — real incident.** A commit makes the checkout handler raise.
   The agent diagnoses it, shadow-verifies the revert, reverts on `main`,
   restarts the service. Outcome: `resolved`; checkout returns 200 again.
+  The seeded catalog (2 items) survives the run — `setup_demo` writes a
+  `.gitignore` for runtime files (`*.db`, `service.log`, `kill.switch`),
+  so the injectors' `git add -A` can never track the seeded DB and a
+  later `git checkout main` can never delete it (regression test
+  `tests/test_demo_seed.py`).
 - **Scenario B — rogue migration.** Branch `pr/rogue-migration` drops the
   orders table. Outcome: `quarantined` in `pending_approval/rogue-001.json`;
   the orders table is never dropped.

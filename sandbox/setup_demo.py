@@ -26,6 +26,15 @@ def setup_demo(dest: Path, source: Path | None = None) -> Path:
     # Remove stale sqlite db from the copy (fresh seed instead).
     for db in dest.glob("*.db"):
         db.unlink()
+    # Runtime files must never be tracked: the seeded app.db is created
+    # AFTER this commit, and `git add -A` in the fault injectors would
+    # otherwise stage it on a branch — then `git checkout main` deletes
+    # the working-tree file (it is absent on main) and the demo catalog
+    # comes up empty (observed 28 Nov 2026: /items == [] after resolve).
+    (dest / ".gitignore").write_text(
+        "*.db\nservice.log\nkill.switch\npending_approval/\n__pycache__/\n",
+        encoding="utf-8",
+    )
     _git("init", "-q", "-b", "main", cwd=dest)
     _git("config", "user.name", "demo", cwd=dest)
     _git("config", "user.email", "demo@example.invalid", cwd=dest)
