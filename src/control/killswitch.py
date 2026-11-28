@@ -3,7 +3,16 @@
 Activation MUST: (a) flip an atomic kill event, (b) revoke all active
 CapabilityTokens, (c) SIGKILL the entire child subprocess group,
 (d) cancel all pending asyncio tasks immediately — never waiting for an
-LLM call or tool to finish. Target: <200ms mid-flight cancellation.
+LLM call or tool to finish.
+
+Honesty note (measured 28 Nov 2026, scripts/bench_killswitch.py): the
+trigger itself only *issues* revoke + SIGKILL + cancel; the process
+group and the tasks die asynchronously afterwards. The number that
+matters is wall time from trigger until everything is CONFIRMED dead
+(tokens revoked, group reaped, in-flight task cancelled, lock released).
+Internal SLO for that wall time is <200 ms under real load. SIGKILL on
+local Linux is sub-millisecond by nature, so a sub-millisecond trigger
+time is not a trophy — it only proves the plumbing was issued.
 """
 from __future__ import annotations
 
@@ -54,7 +63,16 @@ def check_kill_switch_file(path: str = "kill.switch") -> bool:
 
 
 def trigger_kill(source: str = "api") -> dict:
-    """Activate the kill switch. Returns measured timings (real ms)."""
+    """Activate the kill switch. Returns measured timings (real ms).
+
+    ``kill_ms`` is the time to ISSUE revoke + SIGKILL + cancel — not the
+    time until everything is dead (that is async and must be confirmed by
+    the caller, e.g. by polling the child and the tasks). ``tasks_cancelled``
+    is an exact count when the trigger runs on the loop thread; when it
+    runs on a foreign thread (dashboard request) the cancellation is
+    scheduled on the loop via call_soon_threadsafe and the count is
+    filled into the returned dict by that callback (None until then).
+    """
     t0 = time.monotonic()
     _kill_event.set()
     if _loop is not None and not _loop.is_closed():
@@ -69,25 +87,52 @@ def trigger_kill(source: str = "api") -> dict:
             killed_pgroups.append(pgid)
         except (ProcessLookupError, PermissionError, OSError):
             pass
-    # Cancel pending asyncio tasks on the registered loop.
-    cancelled = 0
-    if _loop is not None and not _loop.is_closed():
-        for task in asyncio.all_tasks(_loop):
-            if not task.done():
-                task.cancel()
-                cancelled += 1
-    elapsed_ms = (time.monotonic() - t0) * 1000
-    return {
+    # Cancel pending asyncio tasks. Touching loop internals (all_tasks /
+    # Task.cancel) from a foreign thread is not thread-safe: the safe
+    # route is call_soon_threadsafe. Only cancel directly when this IS
+    # the loop thread (the SIGTERM/SIGINT signal-handler path).
+    result: dict = {
         "killed": True,
         "source": source,
         "tokens_revoked": revoked,
         "pgroups_killed": killed_pgroups,
-        "tasks_cancelled": cancelled,
-        "kill_ms": round(elapsed_ms, 2),
+        "tasks_cancelled": None,
+        "kill_ms": None,
     }
+    if _loop is not None and not _loop.is_closed():
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is _loop:
+            result["tasks_cancelled"] = _cancel_all_tasks()
+        else:
+            _loop.call_soon_threadsafe(_cancel_all_tasks_into, result)
+    elapsed_ms = (time.monotonic() - t0) * 1000
+    result["kill_ms"] = round(elapsed_ms, 2)
+    return result
+
+
+def _cancel_all_tasks() -> int:
+    """Cancel every pending task. MUST run on the loop thread."""
+    cancelled = 0
+    for task in asyncio.all_tasks():
+        if not task.done():
+            task.cancel()
+            cancelled += 1
+    return cancelled
+
+
+def _cancel_all_tasks_into(result: dict) -> None:
+    """Loop-thread callback: cancel tasks and fill the count into result."""
+    result["tasks_cancelled"] = _cancel_all_tasks()
 
 
 def reset_for_tests() -> None:
     """Test-only reset (never used in production runs)."""
     _kill_event.clear()
+    _asyncio_kill.clear()
     _child_pgroups.clear()
+    global _engine, _loop
+    _engine = None
+    _loop = None
